@@ -220,3 +220,57 @@ button, input { font: inherit; }
 .level-pill.warning { color: #fbbf24; border-color: rgba(251, 191, 36, 0.5); }
 .level-pill.info { color: var(--accent); }
 .demo-tag { color: #fbbf24; font-size: 0.78rem; text-transform: uppercase; }
+
+/* Phase 4 incidents panel */
+.incident-stats { margin-top: 1rem; }
+.incident-stats .stat-value { font-size: 1.7rem; }
+.stat-mttr { font-size: 1.15rem !important; padding-top: 0.45rem; }
+.incident-form {
+  display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0.75rem 0;
+}
+.incident-form input, .incident-form select {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+  padding: 0.55rem 0.8rem; color: var(--text);
+}
+.incident-form input:focus, .incident-form select:focus {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+.incident-title-input { flex: 1 1 280px; }
+.incident-list {
+  list-style: none; margin: 0.75rem 0 1.5rem; padding: 0;
+  display: grid; gap: 0.5rem;
+}
+.incident-row {
+  display: flex; align-items: baseline; gap: 0.7rem; flex-wrap: wrap;
+  width: 100%; text-align: left; cursor: pointer; color: var(--text);
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 10px; padding: 0.65rem 0.9rem; font-size: 0.92rem;
+}
+.incident-row:hover, .incident-row.selected { border-color: var(--accent); }
+.incident-row-title { flex: 1 1 220px; }
+.sev-pill, .status-badge {
+  border-radius: 999px; padding: 0.05rem 0.55rem; font-size: 0.72rem;
+  text-transform: uppercase; letter-spacing: 0.04em;
+  border: 1px solid var(--border); color: var(--muted); white-space: nowrap;
+}
+.sev-critical { color: var(--danger); border-color: rgba(248, 113, 113, 0.55); }
+.sev-high { color: #fb923c; border-color: rgba(251, 146, 60, 0.5); }
+.sev-medium { color: #fbbf24; border-color: rgba(251, 191, 36, 0.5); }
+.sev-low { color: var(--accent); }
+.status-open { color: var(--danger); }
+.status-acknowledged { color: #fbbf24; }
+.status-resolved { color: var(--accent); }
+.incident-detail {
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 14px; padding: 1.1rem; margin: 1rem 0 1.5rem;
+}
+.incident-detail h4 { margin: 0.75rem 0 0.5rem; }
+.incident-detail h4:first-child { margin-top: 0; }
+.graph-wrap { overflow-x: auto; margin: 0.75rem 0; }
+.dep-graph { width: 100%; height: auto; }
+.dep-node { fill: var(--panel-2); stroke: var(--border); }
+.dep-label {
+  fill: var(--text); font-size: 13px; text-anchor: middle;
+  font-family: inherit;
+}
+.dep-list { margin: 0.5rem 0 1.5rem; padding-left: 1.2rem; display: grid; gap: 0.3rem; }

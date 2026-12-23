@@ -164,3 +164,152 @@ class DemoScenarioOut(BaseModel):
     correlation_id: str
     entries_indexed: int
     message: str
+
+
+# --- Phase 4 incident management -------------------------------------------
+
+
+class IncidentSeverity(str, Enum):
+    critical = "critical"
+    high = "high"
+    medium = "medium"
+    low = "low"
+
+
+class IncidentStatus(str, Enum):
+    open = "open"
+    acknowledged = "acknowledged"
+    resolved = "resolved"
+
+
+class IncidentSource(str, Enum):
+    manual = "manual"
+    alert = "alert"
+    correlation = "correlation"
+    demo = "demo"
+
+
+class DependencyKind(str, Enum):
+    http = "http"
+    database = "database"
+    cache = "cache"
+    queue = "queue"
+    other = "other"
+
+
+class IncidentCreateIn(BaseModel):
+    title: str = Field(min_length=1, max_length=300)
+    description: str = Field(default="", max_length=4000)
+    severity: IncidentSeverity = IncidentSeverity.medium
+    service: str = Field(default="", max_length=128)
+    correlation_id: str | None = Field(default=None, max_length=128)
+    owner: str | None = Field(default=None, max_length=200)
+
+
+class IncidentUpdateIn(BaseModel):
+    """PATCH body; only fields actually sent are applied."""
+
+    status: IncidentStatus | None = None
+    severity: IncidentSeverity | None = None
+    owner: str | None = Field(default=None, max_length=200)
+    resolution: str | None = Field(default=None, max_length=4000)
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    description: str | None = Field(default=None, max_length=4000)
+
+
+class IncidentNoteIn(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+
+
+class IncidentFromCorrelationIn(BaseModel):
+    correlation_id: str = Field(min_length=1, max_length=128)
+    title: str | None = Field(default=None, max_length=300)
+
+
+class IncidentFromAlertIn(BaseModel):
+    """A Phase 2 threshold-alert payload (name/severity/message from
+    /api/monitoring/summary alerts, plus the affected service)."""
+
+    name: str = Field(min_length=1, max_length=200)
+    message: str = Field(default="", max_length=4000)
+    # Monitoring alerts use warning|critical; incident severities are
+    # critical|high|medium|low. Accept either vocabulary, map warning→high.
+    severity: str = Field(default="high", max_length=16)
+    service: str = Field(default="", max_length=128)
+
+
+class IncidentEventOut(BaseModel):
+    id: int
+    event_type: str
+    message: str
+    actor: str
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class IncidentOut(BaseModel):
+    id: int
+    title: str
+    description: str
+    severity: IncidentSeverity
+    status: IncidentStatus
+    source: IncidentSource
+    service: str
+    correlation_id: str | None = None
+    owner: str | None = None
+    created_by: str
+    created_at: datetime
+    acknowledged_at: datetime | None = None
+    resolved_at: datetime | None = None
+    resolution: str | None = None
+
+    model_config = {"from_attributes": True}
+
+
+class IncidentDetailOut(IncidentOut):
+    timeline: list[IncidentEventOut] = Field(default_factory=list)
+    # Phase 3 correlation summary for the linked correlation ID, or None
+    # when there is no correlation ID / OpenSearch is unavailable / no
+    # entries exist. Never fabricated.
+    correlation_summary: CorrelationSummary | None = None
+    correlation_available: bool = False
+
+
+class IncidentStatsOut(BaseModel):
+    by_status: dict[str, int]
+    by_severity: dict[str, int]
+    open_critical: int
+    resolved_count: int
+    # Mean time to resolve in minutes over resolved incidents; None when
+    # nothing has been resolved yet (no fake zero).
+    mean_time_to_resolve_minutes: float | None = None
+
+
+class DependencyCreateIn(BaseModel):
+    service: str = Field(min_length=1, max_length=128)
+    depends_on: str = Field(min_length=1, max_length=128)
+    kind: DependencyKind = DependencyKind.http
+
+
+class DependencyOut(BaseModel):
+    id: int
+    service: str
+    depends_on: str
+    kind: DependencyKind
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ServiceGraphOut(BaseModel):
+    nodes: list[str]
+    edges: list[DependencyOut]
+
+
+class IncidentDemoOut(BaseModel):
+    incident: IncidentDetailOut
+    correlation_id: str | None = None
+    logs_seeded: bool
+    dependencies_seeded: list[str]
+    message: str

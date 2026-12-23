@@ -232,3 +232,156 @@ export function runDemoScenario(token: string): Promise<DemoScenario> {
     headers: { Authorization: `Bearer ${token}` },
   });
 }
+
+// --- Phase 4 incident management -------------------------------------------
+
+export type IncidentSeverity = "critical" | "high" | "medium" | "low";
+export type IncidentStatus = "open" | "acknowledged" | "resolved";
+
+export interface Incident {
+  id: number;
+  title: string;
+  description: string;
+  severity: IncidentSeverity;
+  status: IncidentStatus;
+  source: string;
+  service: string;
+  correlation_id: string | null;
+  owner: string | null;
+  created_by: string;
+  created_at: string;
+  acknowledged_at: string | null;
+  resolved_at: string | null;
+  resolution: string | null;
+}
+
+export interface IncidentEvent {
+  id: number;
+  event_type: string;
+  message: string;
+  actor: string;
+  created_at: string;
+}
+
+export interface IncidentDetail extends Incident {
+  timeline: IncidentEvent[];
+  correlation_summary: CorrelationTimeline["summary"] | null;
+  correlation_available: boolean;
+}
+
+export interface IncidentStats {
+  by_status: Record<string, number>;
+  by_severity: Record<string, number>;
+  open_critical: number;
+  resolved_count: number;
+  mean_time_to_resolve_minutes: number | null;
+}
+
+export interface ServiceDependency {
+  id: number;
+  service: string;
+  depends_on: string;
+  kind: string;
+  created_at: string;
+}
+
+export interface ServiceGraph {
+  nodes: string[];
+  edges: ServiceDependency[];
+}
+
+export interface IncidentDemo {
+  incident: IncidentDetail;
+  correlation_id: string | null;
+  logs_seeded: boolean;
+  dependencies_seeded: string[];
+  message: string;
+}
+
+function authHeaders(token: string): Record<string, string> {
+  return { Authorization: `Bearer ${token}` };
+}
+
+export function fetchIncidents(token: string): Promise<Incident[]> {
+  return request<Incident[]>("/api/incidents?limit=50", {
+    headers: authHeaders(token),
+  });
+}
+
+export function fetchIncidentStats(token: string): Promise<IncidentStats> {
+  return request<IncidentStats>("/api/incidents/stats", {
+    headers: authHeaders(token),
+  });
+}
+
+export function fetchIncident(
+  token: string,
+  id: number,
+): Promise<IncidentDetail> {
+  return request<IncidentDetail>(`/api/incidents/${id}`, {
+    headers: authHeaders(token),
+  });
+}
+
+export interface IncidentCreate {
+  title: string;
+  description?: string;
+  severity: IncidentSeverity;
+  service?: string;
+  owner?: string;
+}
+
+export function createIncident(
+  token: string,
+  payload: IncidentCreate,
+): Promise<IncidentDetail> {
+  return request<IncidentDetail>("/api/incidents", {
+    method: "POST",
+    headers: authHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export interface IncidentUpdate {
+  status?: IncidentStatus;
+  severity?: IncidentSeverity;
+  owner?: string | null;
+  resolution?: string;
+}
+
+export function updateIncident(
+  token: string,
+  id: number,
+  payload: IncidentUpdate,
+): Promise<IncidentDetail> {
+  return request<IncidentDetail>(`/api/incidents/${id}`, {
+    method: "PATCH",
+    headers: authHeaders(token),
+    body: JSON.stringify(payload),
+  });
+}
+
+export function addIncidentNote(
+  token: string,
+  id: number,
+  message: string,
+): Promise<IncidentDetail> {
+  return request<IncidentDetail>(`/api/incidents/${id}/notes`, {
+    method: "POST",
+    headers: authHeaders(token),
+    body: JSON.stringify({ message }),
+  });
+}
+
+export function runIncidentDemo(token: string): Promise<IncidentDemo> {
+  return request<IncidentDemo>("/api/incidents/demo", {
+    method: "POST",
+    headers: authHeaders(token),
+  });
+}
+
+export function fetchServiceGraph(token: string): Promise<ServiceGraph> {
+  return request<ServiceGraph>("/api/services/graph", {
+    headers: authHeaders(token),
+  });
+}

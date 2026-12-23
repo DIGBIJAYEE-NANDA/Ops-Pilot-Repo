@@ -33,6 +33,11 @@ class Settings:
     log_shipping_enabled: bool = os.getenv(
         "LOG_SHIPPING_ENABLED", "true"
     ).strip().lower() in ("1", "true", "yes", "on")
+    # Phase 4 notification engine (minimal): if set, incident created /
+    # resolved events POST a JSON payload here, best-effort. Empty = the
+    # notification is only recorded on the incident timeline. There is no
+    # email/SMTP sending yet — that is future work, not faked here.
+    notification_webhook_url: str = os.getenv("NOTIFICATION_WEBHOOK_URL", "").strip()
     cors_origins: tuple[str, ...] = tuple(
         origin.strip()
         for origin in os.getenv(

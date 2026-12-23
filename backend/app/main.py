@@ -1,21 +1,33 @@
-"""OpsPilot API — Phase 3 (Log intelligence) slice.
+"""OpsPilot API — Phase 4 (Incident management) slice.
 
 Provides health, JWT authentication, Prometheus metrics/monitoring
-(Phase 2) and centralised logs in OpenSearch with correlation-ID search
-and cross-service timelines (Phase 3). Every request carries a
-correlation ID. When Prometheus/OpenSearch are unreachable the APIs say
-so honestly; nothing fabricates data.
+(Phase 2), centralised logs in OpenSearch with correlation-ID search
+and cross-service timelines (Phase 3), and incidents with lifecycle
+timelines, service dependency mapping and resolution tracking
+(Phase 4). Every request carries a correlation ID. When
+Prometheus/OpenSearch are unreachable the APIs say so honestly;
+nothing fabricates data.
 """
 
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .config import settings
 from .database import Base, engine, get_db
+from .incidents import (
+    ALERT_SEVERITY_MAP,
+    DEMO_DEPENDENCIES,
+    add_event,
+    apply_update,
+    create_incident,
+    ensure_dependency,
+    incident_stats,
+    service_graph,
+)
 from .logs import (
     CorrelationMiddleware,
     OpenSearchClient,
@@ -28,11 +40,25 @@ from .logs import (
     summarise_timeline,
 )
 from .metrics import PrometheusMetricsMiddleware, metrics_response
-from .models import User
+from .models import Incident, ServiceDependency, User
 from .monitoring import PrometheusClient, build_summary
 from .schemas import (
     CorrelationTimelineOut,
     DemoScenarioOut,
+    DependencyCreateIn,
+    DependencyOut,
+    IncidentCreateIn,
+    IncidentDemoOut,
+    IncidentDetailOut,
+    IncidentEventOut,
+    IncidentFromAlertIn,
+    IncidentFromCorrelationIn,
+    IncidentNoteIn,
+    IncidentOut,
+    IncidentSeverity,
+    IncidentStatsOut,
+    IncidentStatus,
+    IncidentUpdateIn,
     LogBatchIn,
     LogEntryIn,
     LogIngestOut,
@@ -43,6 +69,7 @@ from .schemas import (
     MonitoringSummaryOut,
     OverviewOut,
     RegisterRequest,
+    ServiceGraphOut,
     TokenOut,
     UserOut,
 )
@@ -55,9 +82,9 @@ MODULES: list[ModuleStatus] = [
     ModuleStatus(name="Kubernetes monitoring", function="Pod, deployment and node health", phase=5, status="planned"),
     ModuleStatus(name="Database monitoring", function="Connections, queries and availability", phase=2, status="planned"),
     ModuleStatus(name="Log intelligence", function="Centralised logs and correlation IDs", phase=3, status="in_progress"),
-    ModuleStatus(name="Incident management", function="Alerts, ownership and resolution", phase=4, status="planned"),
+    ModuleStatus(name="Incident management", function="Alerts, ownership and resolution", phase=4, status="in_progress"),
     ModuleStatus(name="AI-powered RCA", function="Evidence-based root-cause suggestions", phase=5, status="planned"),
-    ModuleStatus(name="Notification engine", function="Email and other alert channels", phase=4, status="planned"),
+    ModuleStatus(name="Notification engine", function="Email and other alert channels", phase=4, status="in_progress"),
 ]
 
 
@@ -69,7 +96,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="OpsPilot API", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="OpsPilot API", version="0.4.0", lifespan=lifespan)
 app.add_middleware(PrometheusMetricsMiddleware)
 app.add_middleware(CorrelationMiddleware)
 app.add_middleware(
@@ -171,18 +198,26 @@ def get_monitoring_summary(
 
 
 @app.get("/api/overview", response_model=OverviewOut)
-def overview(_current_user: User = Depends(get_current_user)) -> OverviewOut:
+def overview(
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> OverviewOut:
     summary = monitoring_summary()
     services = (
         sum(1 for target in summary.targets if target.health == "up")
         if summary.available
         else 0
     )
+    open_incidents = db.scalar(
+        select(func.count())
+        .select_from(Incident)
+        .where(Incident.status != IncidentStatus.resolved.value)
+    ) or 0
     return OverviewOut(
         services=services,
-        incidents=0,  # Incident management arrives in Phase 4.
+        incidents=open_incidents,
         alerts=len(summary.alerts),
-        phase="Phase 3 – Log intelligence",
+        phase="Phase 4 – Incident management",
         modules=MODULES,
     )
 
@@ -309,3 +344,402 @@ def demo_scenario(
             f"/api/logs/correlation/{correlation_id} for the timeline."
         ),
     )
+
+
+# --- Phase 4 incident management -------------------------------------------
+# NOTE: /api/incidents/stats, /from-correlation, /from-alert and /demo are
+# declared before /api/incidents/{incident_id} so the literal paths win.
+
+
+def _incident_or_404(db: Session, incident_id: int) -> Incident:
+    incident = db.get(Incident, incident_id)
+    if incident is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Incident {incident_id} not found",
+        )
+    return incident
+
+
+def _incident_detail(
+    db: Session, incident: Incident, client: OpenSearchClient
+) -> IncidentDetailOut:
+    detail = IncidentDetailOut.model_validate(incident)
+    detail.timeline = [
+        IncidentEventOut.model_validate(event) for event in incident.events
+    ]
+    if incident.correlation_id:
+        body = build_search_body(
+            correlation_id=incident.correlation_id, limit=200, ascending=True
+        )
+        try:
+            found = client.search(body)
+        except OpenSearchError:
+            found = []
+            detail.correlation_available = False
+        else:
+            detail.correlation_available = True
+            if found:
+                _, summary = summarise_timeline(incident.correlation_id, found)
+                detail.correlation_summary = summary
+    return detail
+
+
+@app.post(
+    "/api/incidents",
+    response_model=IncidentDetailOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_incident_endpoint(
+    payload: IncidentCreateIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+) -> IncidentDetailOut:
+    incident = create_incident(
+        db,
+        title=payload.title,
+        description=payload.description,
+        severity=payload.severity,
+        source="manual",
+        service=payload.service,
+        correlation_id=payload.correlation_id,
+        owner=payload.owner,
+        created_by=current_user.email,
+    )
+    return _incident_detail(db, incident, client)
+
+
+@app.get("/api/incidents", response_model=list[IncidentOut])
+def list_incidents(
+    status_filter: IncidentStatus | None = Query(default=None, alias="status"),
+    severity: IncidentSeverity | None = None,
+    service: str | None = Query(default=None, max_length=128),
+    limit: int = Query(default=50, ge=1, le=200),
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[IncidentOut]:
+    query = select(Incident)
+    if status_filter is not None:
+        query = query.where(Incident.status == status_filter.value)
+    if severity is not None:
+        query = query.where(Incident.severity == severity.value)
+    if service:
+        query = query.where(Incident.service == service)
+    incidents = db.scalars(
+        query.order_by(Incident.created_at.desc(), Incident.id.desc()).limit(limit)
+    ).all()
+    return [IncidentOut.model_validate(i) for i in incidents]
+
+
+@app.get("/api/incidents/stats", response_model=IncidentStatsOut)
+def get_incident_stats(
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> IncidentStatsOut:
+    return incident_stats(db)
+
+
+@app.post(
+    "/api/incidents/from-correlation",
+    response_model=IncidentDetailOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def incident_from_correlation(
+    payload: IncidentFromCorrelationIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+) -> IncidentDetailOut:
+    """Build an incident from a Phase 3 cross-service correlation timeline."""
+    body = build_search_body(
+        correlation_id=payload.correlation_id, limit=200, ascending=True
+    )
+    try:
+        found = client.search(body)
+    except OpenSearchError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    if not found:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No log entries found for correlation ID {payload.correlation_id}",
+        )
+    entries, summary = summarise_timeline(payload.correlation_id, found)
+    severity = (
+        IncidentSeverity.critical
+        if summary.error_count > 0
+        else IncidentSeverity.high
+        if summary.warning_count > 0
+        else IncidentSeverity.medium
+    )
+    first_error = next(
+        (e for e in entries if e.level.value in ("error", "critical")), None
+    )
+    service = first_error.service if first_error else summary.services[0]
+    title = payload.title or (
+        f"{service} errors in request {payload.correlation_id[:8]}…"
+        if summary.error_count
+        else f"Investigate request {payload.correlation_id[:8]}…"
+    )
+    description = (
+        f"Created from correlation ID {payload.correlation_id}: "
+        f"{summary.total_entries} log entries across "
+        f"{' → '.join(summary.services)}; {summary.error_count} errors, "
+        f"{summary.warning_count} warnings"
+        + (
+            f"; span {summary.duration_ms:.0f}ms."
+            if summary.duration_ms is not None
+            else "."
+        )
+        + (
+            f" First error: [{first_error.service}] {first_error.message}"
+            if first_error
+            else ""
+        )
+    )
+    incident = create_incident(
+        db,
+        title=title,
+        description=description,
+        severity=severity,
+        source="correlation",
+        service=service,
+        correlation_id=payload.correlation_id,
+        owner=None,
+        created_by=current_user.email,
+    )
+    return _incident_detail(db, incident, client)
+
+
+@app.post(
+    "/api/incidents/from-alert",
+    response_model=IncidentDetailOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def incident_from_alert(
+    payload: IncidentFromAlertIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+) -> IncidentDetailOut:
+    """Create an incident from a Phase 2 threshold-alert payload."""
+    severity = ALERT_SEVERITY_MAP.get(payload.severity.strip().lower())
+    if severity is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"Unknown alert severity '{payload.severity}'; expected one of "
+                f"{sorted(ALERT_SEVERITY_MAP)}"
+            ),
+        )
+    incident = create_incident(
+        db,
+        title=f"Alert: {payload.name}",
+        description=payload.message or f"Threshold alert {payload.name} fired.",
+        severity=severity,
+        source="alert",
+        service=payload.service,
+        correlation_id=None,
+        owner=None,
+        created_by=current_user.email,
+    )
+    return _incident_detail(db, incident, client)
+
+
+@app.post(
+    "/api/incidents/demo",
+    response_model=IncidentDemoOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def incident_demo(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+) -> IncidentDemoOut:
+    """Interview demo: payment 504 incident + dependency chain.
+
+    Seeds the demo dependency graph and, when OpenSearch is reachable,
+    the labelled payment 504 log scenario linked by correlation ID.
+    Without OpenSearch it still creates the incident and says so —
+    demo data is never passed off as real telemetry.
+    """
+    seeded: list[str] = []
+    for service, depends_on, kind in DEMO_DEPENDENCIES:
+        _, created = ensure_dependency(db, service, depends_on, kind)
+        if created:
+            seeded.append(f"{service} -> {depends_on} ({kind})")
+    db.commit()
+
+    correlation_id: str | None = new_correlation_id()
+    logs_seeded = False
+    log_note = ""
+    try:
+        documents = [
+            entry_to_document(entry)
+            for entry in demo_scenario_entries(correlation_id)
+        ]
+        client.index_entries(documents)
+        logs_seeded = True
+    except OpenSearchError as exc:
+        log_note = f" OpenSearch unavailable, so no demo logs were seeded ({exc})."
+        correlation_id = None
+
+    incident = create_incident(
+        db,
+        title="[Demo] payment-api returning HTTP 504",
+        description=(
+            "Demo incident (seeded by POST /api/incidents/demo): "
+            "api-gateway → payment-api → order-service, database query "
+            "timeout downstream, HTTP 504 to the caller."
+            + (
+                f" Linked correlation ID {correlation_id} has the "
+                "cross-service log timeline (metadata.demo=true)."
+                if logs_seeded
+                else log_note
+            )
+        ),
+        severity=IncidentSeverity.critical,
+        source="demo",
+        service="payment-api",
+        correlation_id=correlation_id,
+        owner=None,
+        created_by=current_user.email,
+    )
+    return IncidentDemoOut(
+        incident=_incident_detail(db, incident, client),
+        correlation_id=correlation_id,
+        logs_seeded=logs_seeded,
+        dependencies_seeded=seeded,
+        message=(
+            "Demo incident created. "
+            + (
+                f"Seeded {len(seeded)} dependency edges. "
+                if seeded
+                else "Demo dependency edges already existed. "
+            )
+            + (
+                "Demo logs seeded under the correlation ID."
+                if logs_seeded
+                else "No demo logs seeded — OpenSearch unavailable."
+            )
+        ),
+    )
+
+
+@app.get("/api/incidents/{incident_id}", response_model=IncidentDetailOut)
+def get_incident(
+    incident_id: int,
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+) -> IncidentDetailOut:
+    return _incident_detail(db, _incident_or_404(db, incident_id), client)
+
+
+@app.patch("/api/incidents/{incident_id}", response_model=IncidentDetailOut)
+def update_incident(
+    incident_id: int,
+    payload: IncidentUpdateIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+) -> IncidentDetailOut:
+    incident = _incident_or_404(db, incident_id)
+    fields = payload.model_fields_set
+    incident = apply_update(
+        db,
+        incident,
+        actor=current_user.email,
+        status=payload.status if "status" in fields else None,
+        severity=payload.severity if "severity" in fields else None,
+        owner=payload.owner,
+        owner_sent="owner" in fields,
+        resolution=payload.resolution if "resolution" in fields else None,
+        title=payload.title if "title" in fields else None,
+        description=payload.description if "description" in fields else None,
+    )
+    return _incident_detail(db, incident, client)
+
+
+@app.post(
+    "/api/incidents/{incident_id}/notes", response_model=IncidentDetailOut
+)
+def add_incident_note(
+    incident_id: int,
+    payload: IncidentNoteIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+) -> IncidentDetailOut:
+    incident = _incident_or_404(db, incident_id)
+    add_event(db, incident, "note", payload.message.strip(), current_user.email)
+    db.commit()
+    db.refresh(incident)
+    return _incident_detail(db, incident, client)
+
+
+# --- Service dependency mapping --------------------------------------------
+
+
+@app.post(
+    "/api/services/dependencies",
+    response_model=DependencyOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_dependency(
+    payload: DependencyCreateIn,
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DependencyOut:
+    service = payload.service.strip()
+    depends_on = payload.depends_on.strip()
+    if service == depends_on:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A service cannot depend on itself",
+        )
+    dependency, created = ensure_dependency(
+        db, service, depends_on, payload.kind.value
+    )
+    if not created:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Dependency {service} -> {depends_on} already exists",
+        )
+    db.commit()
+    db.refresh(dependency)
+    return DependencyOut.model_validate(dependency)
+
+
+@app.get("/api/services/graph", response_model=ServiceGraphOut)
+def get_service_graph(
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ServiceGraphOut:
+    nodes, edges = service_graph(db)
+    return ServiceGraphOut(
+        nodes=nodes,
+        edges=[DependencyOut.model_validate(edge) for edge in edges],
+    )
+
+
+@app.delete(
+    "/api/services/dependencies/{dependency_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_dependency(
+    dependency_id: int,
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> None:
+    dependency = db.get(ServiceDependency, dependency_id)
+    if dependency is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Dependency {dependency_id} not found",
+        )
+    db.delete(dependency)
+    db.commit()

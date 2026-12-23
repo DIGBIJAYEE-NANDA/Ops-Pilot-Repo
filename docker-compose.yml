@@ -40,6 +40,9 @@ services:
       PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
       OPENSEARCH_URL: ${OPENSEARCH_URL:-http://opensearch:9200}
       LOG_SHIPPING_ENABLED: ${LOG_SHIPPING_ENABLED:-true}
+      # Phase 4 notifications: optional webhook for incident created /
+      # resolved events. Empty (default) = timeline-only notifications.
+      NOTIFICATION_WEBHOOK_URL: ${NOTIFICATION_WEBHOOK_URL:-}
     ports:
       - "8000:8000"
     depends_on:

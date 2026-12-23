@@ -1,21 +1,34 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import {
   CorrelationTimeline,
+  Incident,
+  IncidentDetail,
+  IncidentSeverity,
+  IncidentStats,
   LogEntry,
   LogSearchResult,
   MonitoringSummary,
   Overview,
+  ServiceGraph,
   User,
+  addIncidentNote,
+  createIncident,
   fetchCorrelationTimeline,
+  fetchIncident,
+  fetchIncidentStats,
+  fetchIncidents,
   fetchMe,
   fetchMonitoring,
   fetchOverview,
+  fetchServiceGraph,
   getToken,
   login,
   register,
   runDemoScenario,
+  runIncidentDemo,
   searchLogs,
   setToken,
+  updateIncident,
 } from "./api";
 
 type AuthMode = "login" | "register";
@@ -494,6 +507,507 @@ function LogsPanel() {
   );
 }
 
+function formatMttr(minutes: number | null): string {
+  if (minutes === null) return "no resolved incidents yet";
+  if (minutes < 60) return `${minutes.toFixed(1)} min`;
+  return `${(minutes / 60).toFixed(1)} h`;
+}
+
+function DependencyGraph({ graph }: { graph: ServiceGraph | null }) {
+  if (!graph) return <p className="muted">Loading service graph…</p>;
+  if (graph.edges.length === 0) {
+    return (
+      <p className="muted">
+        No service dependencies mapped yet. Run the payment 504 incident demo
+        to seed the demo chain, or add edges via POST
+        /api/services/dependencies.
+      </p>
+    );
+  }
+  // Simple layered SVG: columns by longest-path depth from a root service.
+  const depth = new Map<string, number>();
+  const depthOf = (node: string, seen: Set<string>): number => {
+    if (depth.has(node)) return depth.get(node) ?? 0;
+    if (seen.has(node)) return 0; // cycle guard
+    seen.add(node);
+    const parents = graph.edges
+      .filter((edge) => edge.depends_on === node)
+      .map((edge) => edge.service);
+    const value =
+      parents.length === 0
+        ? 0
+        : Math.max(...parents.map((parent) => depthOf(parent, seen))) + 1;
+    depth.set(node, value);
+    return value;
+  };
+  graph.nodes.forEach((node) => depthOf(node, new Set()));
+  const columns = new Map<number, string[]>();
+  graph.nodes.forEach((node) => {
+    const column = depth.get(node) ?? 0;
+    columns.set(column, [...(columns.get(column) ?? []), node]);
+  });
+  const colWidth = 190;
+  const rowHeight = 64;
+  const maxRows = Math.max(...[...columns.values()].map((c) => c.length), 1);
+  const width = Math.max(columns.size, 1) * colWidth + 20;
+  const height = maxRows * rowHeight + 20;
+  const position = new Map<string, { x: number; y: number }>();
+  columns.forEach((nodes, column) => {
+    nodes.forEach((node, row) => {
+      position.set(node, {
+        x: 10 + column * colWidth,
+        y: 10 + row * rowHeight,
+      });
+    });
+  });
+  return (
+    <>
+      <div className="graph-wrap">
+        <svg
+          className="dep-graph"
+          viewBox={`0 0 ${width} ${height}`}
+          role="img"
+          aria-label="Service dependency graph"
+          style={{ minWidth: Math.min(width, 320) }}
+        >
+          <defs>
+            <marker
+              id="dep-arrow"
+              markerWidth="8"
+              markerHeight="8"
+              refX="7"
+              refY="4"
+              orient="auto"
+            >
+              <path d="M0,0 L8,4 L0,8 z" fill="#2dd4bf" />
+            </marker>
+          </defs>
+          {graph.edges.map((edge) => {
+            const from = position.get(edge.service);
+            const to = position.get(edge.depends_on);
+            if (!from || !to) return null;
+            return (
+              <line
+                key={edge.id}
+                x1={from.x + 150}
+                y1={from.y + 22}
+                x2={to.x - 4}
+                y2={to.y + 22}
+                stroke="#2dd4bf"
+                strokeOpacity="0.55"
+                markerEnd="url(#dep-arrow)"
+              />
+            );
+          })}
+          {graph.nodes.map((node) => {
+            const pos = position.get(node) ?? { x: 10, y: 10 };
+            return (
+              <g key={node}>
+                <rect
+                  x={pos.x}
+                  y={pos.y}
+                  width="150"
+                  height="44"
+                  rx="10"
+                  className="dep-node"
+                />
+                <text x={pos.x + 75} y={pos.y + 27} className="dep-label">
+                  {node}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+      <ul className="dep-list">
+        {graph.edges.map((edge) => (
+          <li key={edge.id}>
+            <strong>{edge.service}</strong>
+            <span className="muted"> → depends on </span>
+            <strong>{edge.depends_on}</strong>
+            <span className="muted"> ({edge.kind})</span>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+function IncidentsPanel({ onChanged }: { onChanged: () => void }) {
+  const [incidents, setIncidents] = useState<Incident[] | null>(null);
+  const [stats, setStats] = useState<IncidentStats | null>(null);
+  const [graph, setGraph] = useState<ServiceGraph | null>(null);
+  const [detail, setDetail] = useState<IncidentDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [title, setTitle] = useState("");
+  const [service, setService] = useState("");
+  const [severity, setSeverity] = useState<IncidentSeverity>("high");
+  const [owner, setOwner] = useState("");
+  const [note, setNote] = useState("");
+  const [resolution, setResolution] = useState("");
+  const [assignOwner, setAssignOwner] = useState("");
+
+  const load = useCallback(async () => {
+    const token = getToken();
+    if (!token) return;
+    try {
+      const [list, statsData, graphData] = await Promise.all([
+        fetchIncidents(token),
+        fetchIncidentStats(token),
+        fetchServiceGraph(token),
+      ]);
+      setIncidents(list);
+      setStats(statsData);
+      setGraph(graphData);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load incidents.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  async function act(action: () => Promise<IncidentDetail | null>) {
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await action();
+      if (updated) setDetail(updated);
+      await load();
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Incident action failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const token = () => getToken() ?? "";
+
+  return (
+    <>
+      <p className="muted small">
+        Incidents with lifecycle timelines, ownership and resolution
+        tracking. Create one manually, from a correlation ID or alert via
+        the API, or run the labelled payment 504 demo.
+      </p>
+
+      {stats && (
+        <section className="stat-grid incident-stats" aria-label="Incident stats">
+          <article className="stat">
+            <span className="stat-value">{stats.by_status.open ?? 0}</span>
+            <span className="stat-label">Open</span>
+          </article>
+          <article className="stat">
+            <span className="stat-value">
+              {stats.by_status.acknowledged ?? 0}
+            </span>
+            <span className="stat-label">Acknowledged</span>
+          </article>
+          <article className="stat">
+            <span className="stat-value">{stats.by_status.resolved ?? 0}</span>
+            <span className="stat-label">Resolved</span>
+          </article>
+          <article className="stat">
+            <span className="stat-value">{stats.open_critical}</span>
+            <span className="stat-label">Open critical</span>
+          </article>
+          <article className="stat">
+            <span className="stat-value stat-mttr">
+              {formatMttr(stats.mean_time_to_resolve_minutes)}
+            </span>
+            <span className="stat-label">Mean time to resolve</span>
+          </article>
+        </section>
+      )}
+
+      <div className="log-controls">
+        <button
+          type="button"
+          className="primary log-demo"
+          disabled={busy}
+          onClick={() =>
+            void act(async () => {
+              const demo = await runIncidentDemo(token());
+              setNotice(demo.message);
+              return demo.incident;
+            })
+          }
+        >
+          Create incident from payment 504 demo
+        </button>
+        <button
+          type="button"
+          className="ghost"
+          disabled={busy}
+          onClick={() => void load()}
+        >
+          Refresh incidents
+        </button>
+      </div>
+      {notice && <p className="muted small">{notice}</p>}
+      {error && (
+        <div className="error banner" role="alert">
+          {error}
+        </div>
+      )}
+
+      <form
+        className="incident-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void act(async () => {
+            const created = await createIncident(token(), {
+              title: title.trim(),
+              severity,
+              service: service.trim() || undefined,
+              owner: owner.trim() || undefined,
+            });
+            setTitle("");
+            setService("");
+            setOwner("");
+            return created;
+          });
+        }}
+      >
+        <input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="New incident title…"
+          aria-label="Incident title"
+          required
+          className="incident-title-input"
+        />
+        <input
+          value={service}
+          onChange={(e) => setService(e.target.value)}
+          placeholder="Service"
+          aria-label="Affected service"
+        />
+        <select
+          value={severity}
+          onChange={(e) => setSeverity(e.target.value as IncidentSeverity)}
+          aria-label="Severity"
+        >
+          <option value="critical">critical</option>
+          <option value="high">high</option>
+          <option value="medium">medium</option>
+          <option value="low">low</option>
+        </select>
+        <input
+          value={owner}
+          onChange={(e) => setOwner(e.target.value)}
+          placeholder="Owner (optional)"
+          aria-label="Owner"
+        />
+        <button type="submit" className="ghost" disabled={busy || !title.trim()}>
+          Create incident
+        </button>
+      </form>
+
+      {incidents === null && !error && (
+        <p className="muted">Loading incidents…</p>
+      )}
+      {incidents !== null && incidents.length === 0 && (
+        <p className="muted">
+          No incidents yet. Create one above or run the payment 504 demo.
+        </p>
+      )}
+      {incidents !== null && incidents.length > 0 && (
+        <ul className="incident-list">
+          {incidents.map((incident) => (
+            <li key={incident.id}>
+              <button
+                type="button"
+                className={`incident-row${detail?.id === incident.id ? " selected" : ""}`}
+                disabled={busy}
+                onClick={() =>
+                  void act(() => fetchIncident(token(), incident.id))
+                }
+              >
+                <span className={`sev-pill sev-${incident.severity}`}>
+                  {incident.severity}
+                </span>
+                <span className={`status-badge status-${incident.status}`}>
+                  {incident.status}
+                </span>
+                <strong className="incident-row-title">{incident.title}</strong>
+                <span className="muted small">
+                  {incident.service || "no service"} · {incident.source}
+                  {incident.owner ? ` · owner ${incident.owner}` : ""} ·{" "}
+                  {new Date(incident.created_at).toLocaleString()}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {detail && (
+        <section className="incident-detail" aria-label="Incident detail">
+          <h4>
+            #{detail.id} {detail.title}
+          </h4>
+          <p className="muted small">
+            {detail.severity} · {detail.status} · source {detail.source}
+            {detail.service ? ` · service ${detail.service}` : ""}
+            {detail.owner ? ` · owner ${detail.owner}` : " · unassigned"}
+            {detail.correlation_id
+              ? ` · correlation ${detail.correlation_id}`
+              : ""}
+          </p>
+          {detail.description && <p>{detail.description}</p>}
+          {detail.resolution && (
+            <p className="muted">Resolution: {detail.resolution}</p>
+          )}
+          {detail.correlation_id && (
+            <p className="muted small">
+              {detail.correlation_summary
+                ? `Linked logs: ${detail.correlation_summary.total_entries} entries across ${detail.correlation_summary.services.join(" → ")}, ${detail.correlation_summary.error_count} errors.`
+                : detail.correlation_available
+                  ? "Linked correlation ID has no log entries in OpenSearch."
+                  : "Linked log timeline unavailable — OpenSearch could not be reached."}
+            </p>
+          )}
+
+          <div className="log-controls">
+            {detail.status === "open" && (
+              <button
+                type="button"
+                className="ghost"
+                disabled={busy}
+                onClick={() =>
+                  void act(() =>
+                    updateIncident(token(), detail.id, {
+                      status: "acknowledged",
+                    }),
+                  )
+                }
+              >
+                Acknowledge
+              </button>
+            )}
+            {detail.status !== "resolved" && (
+              <>
+                <input
+                  value={resolution}
+                  onChange={(e) => setResolution(e.target.value)}
+                  placeholder="Resolution summary…"
+                  aria-label="Resolution summary"
+                  className="incident-title-input"
+                />
+                <button
+                  type="button"
+                  className="primary log-demo"
+                  disabled={busy}
+                  onClick={() =>
+                    void act(async () => {
+                      const updated = await updateIncident(token(), detail.id, {
+                        status: "resolved",
+                        resolution: resolution.trim() || undefined,
+                      });
+                      setResolution("");
+                      return updated;
+                    })
+                  }
+                >
+                  Resolve
+                </button>
+              </>
+            )}
+            {detail.status === "resolved" && (
+              <button
+                type="button"
+                className="ghost"
+                disabled={busy}
+                onClick={() =>
+                  void act(() =>
+                    updateIncident(token(), detail.id, { status: "open" }),
+                  )
+                }
+              >
+                Reopen
+              </button>
+            )}
+            <input
+              value={assignOwner}
+              onChange={(e) => setAssignOwner(e.target.value)}
+              placeholder="Assign owner…"
+              aria-label="Assign owner"
+            />
+            <button
+              type="button"
+              className="ghost"
+              disabled={busy || !assignOwner.trim()}
+              onClick={() =>
+                void act(async () => {
+                  const updated = await updateIncident(token(), detail.id, {
+                    owner: assignOwner.trim(),
+                  });
+                  setAssignOwner("");
+                  return updated;
+                })
+              }
+            >
+              Assign
+            </button>
+          </div>
+
+          <h4>Timeline</h4>
+          <ol className="log-list timeline">
+            {detail.timeline.map((event) => (
+              <li key={event.id} className="log-entry">
+                <span className="log-time">
+                  {new Date(event.created_at).toLocaleString()}
+                </span>
+                <span className="level-pill info">{event.event_type}</span>
+                <span className="log-message">{event.message}</span>
+                <span className="muted small">{event.actor}</span>
+              </li>
+            ))}
+          </ol>
+          <form
+            className="incident-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void act(async () => {
+                const updated = await addIncidentNote(
+                  token(),
+                  detail.id,
+                  note.trim(),
+                );
+                setNote("");
+                return updated;
+              });
+            }}
+          >
+            <input
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="Add a timeline note…"
+              aria-label="Timeline note"
+              className="incident-title-input"
+            />
+            <button
+              type="submit"
+              className="ghost"
+              disabled={busy || !note.trim()}
+            >
+              Add note
+            </button>
+          </form>
+        </section>
+      )}
+
+      <h4>Service dependency map</h4>
+      <DependencyGraph graph={graph} />
+    </>
+  );
+}
+
 function Dashboard({
   user,
   onLogout,
@@ -537,7 +1051,7 @@ function Dashboard({
         <div className="brand">
           <span className="brand-mark" aria-hidden="true" />
           <span className="brand-name">OpsPilot</span>
-          <span className="phase-pill">{overview?.phase ?? "Phase 3"}</span>
+          <span className="phase-pill">{overview?.phase ?? "Phase 4"}</span>
         </div>
         <div className="topbar-right">
           <span className="user-label">
@@ -562,10 +1076,10 @@ function Dashboard({
           </button>
         </div>
         <p className="muted">
-          Live monitoring from Prometheus and centralised logs from
-          OpenSearch, correlated across services by correlation ID. If a
-          data source is unreachable, its panel says so instead of showing
-          invented data.
+          Live monitoring from Prometheus, centralised logs from OpenSearch
+          correlated across services by correlation ID, and incidents with
+          lifecycle timelines. If a data source is unreachable, its panel
+          says so instead of showing invented data.
         </p>
 
         {error && (
@@ -594,6 +1108,9 @@ function Dashboard({
 
         <h3>Monitoring</h3>
         <MonitoringPanel summary={monitoring} />
+
+        <h3>Incidents</h3>
+        <IncidentsPanel onChanged={() => void load()} />
 
         <h3>Logs explorer</h3>
         <LogsPanel />
