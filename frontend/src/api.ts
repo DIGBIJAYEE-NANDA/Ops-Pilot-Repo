@@ -30,6 +30,49 @@ export interface Overview {
   modules: ModuleStatus[];
 }
 
+export interface HostMetrics {
+  cpu_percent: number | null;
+  memory_percent: number | null;
+  disk_percent: number | null;
+}
+
+export interface TargetStatus {
+  job: string;
+  instance: string;
+  health: string;
+  last_error: string;
+}
+
+export interface ContainerMetric {
+  name: string;
+  cpu_percent: number;
+  memory_mb: number;
+}
+
+export interface MonitoringAlert {
+  name: string;
+  severity: string;
+  message: string;
+  value: number | null;
+  threshold: number | null;
+}
+
+export interface MonitoringSummary {
+  available: boolean;
+  reason: string | null;
+  prometheus_url: string;
+  checked_at: string;
+  host: HostMetrics;
+  targets: TargetStatus[];
+  containers: ContainerMetric[];
+  alerts: MonitoringAlert[];
+  thresholds: {
+    cpu_percent: number;
+    memory_percent: number;
+    disk_percent: number;
+  };
+}
+
 const TOKEN_KEY = "opspilot_token";
 
 export function getToken(): string | null {
@@ -96,6 +139,12 @@ export function fetchMe(token: string): Promise<User> {
 
 export function fetchOverview(token: string): Promise<Overview> {
   return request<Overview>("/api/overview", {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+}
+
+export function fetchMonitoring(token: string): Promise<MonitoringSummary> {
+  return request<MonitoringSummary>("/api/monitoring/summary", {
     headers: { Authorization: `Bearer ${token}` },
   });
 }

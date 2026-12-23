@@ -117,3 +117,64 @@ button, input { font: inherit; }
   gap: 0.75rem; margin-bottom: 0.5rem;
 }
 .module p { color: var(--muted); line-height: 1.45; margin: 0.25rem 0; }
+
+/* Phase 2 monitoring panel */
+.content-head {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 1rem; flex-wrap: wrap;
+}
+.metric-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 1rem; margin-top: 1rem;
+}
+.metric {
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 14px; padding: 1.1rem;
+}
+.metric-head {
+  display: flex; justify-content: space-between; align-items: baseline;
+  margin-bottom: 0.6rem;
+}
+.metric-value { font-weight: 700; color: var(--accent); }
+.bar {
+  height: 10px; border-radius: 999px; background: var(--panel-2);
+  border: 1px solid var(--border); overflow: hidden;
+}
+.bar-fill {
+  height: 100%; background: var(--accent); border-radius: 999px;
+  transition: width 0.4s ease;
+}
+.bar-fill.warn { background: #fbbf24; }
+.bar-fill.danger { background: var(--danger); }
+.metric p { margin: 0.5rem 0 0; }
+
+.alert-list, .target-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.6rem; }
+.alert {
+  border: 1px solid var(--border); border-radius: 10px;
+  padding: 0.75rem 1rem; background: var(--panel);
+}
+.alert.warning { border-color: rgba(251, 191, 36, 0.5); }
+.alert.critical {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(248, 113, 113, 0.08);
+}
+.target-list li {
+  display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 10px; padding: 0.65rem 1rem;
+}
+.dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.dot.up { background: var(--accent); box-shadow: 0 0 8px rgba(45, 212, 191, 0.7); }
+.dot.down { background: var(--danger); box-shadow: 0 0 8px rgba(248, 113, 113, 0.7); }
+
+.table-wrap { overflow-x: auto; }
+.container-table {
+  width: 100%; border-collapse: collapse; background: var(--panel);
+  border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+}
+.container-table th, .container-table td {
+  text-align: left; padding: 0.7rem 1rem;
+  border-bottom: 1px solid var(--border);
+}
+.container-table th { color: var(--muted); font-size: 0.85rem; }
+.container-table tbody tr:last-child td { border-bottom: 0; }

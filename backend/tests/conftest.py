@@ -5,6 +5,9 @@ import tempfile
 _tmp = tempfile.mkdtemp(prefix="opspilot-test-")
 os.environ["DATABASE_URL"] = f"sqlite:///{_tmp}/test.db"
 os.environ["JWT_SECRET"] = "test-secret-not-for-production"
+# Nothing listens here: monitoring endpoints must report "unavailable"
+# quickly and gracefully instead of hanging on DNS for "prometheus".
+os.environ["PROMETHEUS_URL"] = "http://127.0.0.1:9"
 
 import pytest
 from fastapi.testclient import TestClient

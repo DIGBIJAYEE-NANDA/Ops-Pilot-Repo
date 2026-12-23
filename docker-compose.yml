@@ -1,9 +1,14 @@
-# OpsPilot — local development stack (Phase 1: Foundation)
+# OpsPilot — local development stack (Phase 2: Monitoring)
 #
 # Ports:
-#   frontend  http://localhost:8080
-#   backend   http://localhost:8000  (docs at /docs, health at /health)
-#   postgres  localhost:5432
+#   frontend      http://localhost:8080
+#   backend       http://localhost:8000  (docs at /docs, health at /health,
+#                                         Prometheus metrics at /metrics)
+#   postgres      localhost:5432
+#   prometheus    http://localhost:9090  (targets at /targets, alerts at /alerts)
+#   grafana       http://localhost:3000  (admin login from .env, dev default)
+#   node-exporter http://localhost:9100/metrics
+#   cadvisor      http://localhost:8081  (container metrics UI)
 #
 # The defaults below are LOCAL-DEV ONLY. Override them in a .env file
 # (see .env.example) before running this anywhere shared.
@@ -31,11 +36,16 @@ services:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-opspilot}:${POSTGRES_PASSWORD:-opspilot_dev_password}@db:5432/${POSTGRES_DB:-opspilot}
       JWT_SECRET: ${JWT_SECRET:-dev-only-change-me}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://localhost:5173}
+      PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
     ports:
       - "8000:8000"
     depends_on:
       db:
         condition: service_healthy
+      # Started, not healthy: the backend reports monitoring as
+      # "unavailable" until Prometheus answers, so it must never block.
+      prometheus:
+        condition: service_started
 
   frontend:
     build:
@@ -48,5 +58,71 @@ services:
     depends_on:
       - backend
 
+  # --- Phase 2 monitoring -------------------------------------------------
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    # No depends_on for the backend scrape target: Prometheus retries
+    # scrapes, and backend -> prometheus would form a dependency cycle.
+    depends_on:
+      - node-exporter
+      - cadvisor
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    command:
+      - --path.rootfs=/host
+    pid: host
+    ports:
+      - "9100:9100"
+    volumes:
+      - /:/host:ro,rslave
+
+  # cAdvisor needs privileged access and host mounts to read container
+  # stats. On Docker Desktop (Mac/Windows) it sees the Linux VM rather
+  # than the host OS and may fail to start on some setups — that must not
+  # take the rest of the stack down, so nothing depends on it being
+  # healthy and it has no restart policy. If it exits, Prometheus simply
+  # reports the cadvisor target as down. See README for details.
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    privileged: true
+    devices:
+      - /dev/kmsg
+    ports:
+      - "8081:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+      - /dev/disk/:/dev/disk:ro
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      # DEV-ONLY default. Set a real GRAFANA_ADMIN_PASSWORD in .env.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-opspilot_dev_password}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+
 volumes:
   postgres_data:
+  prometheus_data:
+  grafana_data:

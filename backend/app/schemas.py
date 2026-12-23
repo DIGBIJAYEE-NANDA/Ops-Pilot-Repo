@@ -43,3 +43,50 @@ class OverviewOut(BaseModel):
     alerts: int
     phase: str
     modules: list[ModuleStatus]
+
+
+class HostMetrics(BaseModel):
+    """Host usage percentages from node-exporter; None = no data yet."""
+
+    cpu_percent: float | None = None
+    memory_percent: float | None = None
+    disk_percent: float | None = None
+
+
+class TargetStatus(BaseModel):
+    job: str
+    instance: str
+    health: str  # "up" | "down" | "unknown"
+    last_error: str = ""
+
+
+class ContainerMetric(BaseModel):
+    name: str
+    cpu_percent: float
+    memory_mb: float
+
+
+class MonitoringAlert(BaseModel):
+    name: str
+    severity: str  # "warning" | "critical"
+    message: str
+    value: float | None = None
+    threshold: float | None = None
+
+
+class MonitoringThresholds(BaseModel):
+    cpu_percent: float
+    memory_percent: float
+    disk_percent: float
+
+
+class MonitoringSummaryOut(BaseModel):
+    available: bool
+    reason: str | None = None
+    prometheus_url: str
+    checked_at: datetime
+    host: HostMetrics
+    targets: list[TargetStatus]
+    containers: list[ContainerMetric]
+    alerts: list[MonitoringAlert]
+    thresholds: MonitoringThresholds

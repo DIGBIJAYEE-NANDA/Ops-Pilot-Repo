@@ -1,8 +1,9 @@
-"""OpsPilot API — Phase 1 (Foundation) slice.
+"""OpsPilot API — Phase 2 (Monitoring) slice.
 
-Provides health, JWT authentication and an honest empty-state overview.
-Monitoring data arrives in Phase 2 (Prometheus); nothing here fabricates
-live metrics.
+Provides health, JWT authentication, Prometheus metrics for the backend
+itself (GET /metrics) and a monitoring summary read from Prometheus
+(host + container metrics, scrape targets, threshold alerts). When
+Prometheus is unreachable the summary says so; nothing fabricates data.
 """
 
 from contextlib import asynccontextmanager
@@ -14,10 +15,13 @@ from sqlalchemy.orm import Session
 
 from .config import settings
 from .database import Base, engine, get_db
+from .metrics import PrometheusMetricsMiddleware, metrics_response
 from .models import User
+from .monitoring import PrometheusClient, build_summary
 from .schemas import (
     LoginRequest,
     ModuleStatus,
+    MonitoringSummaryOut,
     OverviewOut,
     RegisterRequest,
     TokenOut,
@@ -27,8 +31,8 @@ from .security import create_access_token, decode_access_token, hash_password, v
 
 # Core modules from the OpsPilot plan, with the roadmap phase that delivers each.
 MODULES: list[ModuleStatus] = [
-    ModuleStatus(name="Infrastructure monitoring", function="CPU, RAM, disk and network", phase=2, status="planned"),
-    ModuleStatus(name="Docker monitoring", function="Container health and resource usage", phase=2, status="planned"),
+    ModuleStatus(name="Infrastructure monitoring", function="CPU, RAM, disk and network", phase=2, status="in_progress"),
+    ModuleStatus(name="Docker monitoring", function="Container health and resource usage", phase=2, status="in_progress"),
     ModuleStatus(name="Kubernetes monitoring", function="Pod, deployment and node health", phase=5, status="planned"),
     ModuleStatus(name="Database monitoring", function="Connections, queries and availability", phase=2, status="planned"),
     ModuleStatus(name="Log intelligence", function="Centralised logs and correlation IDs", phase=3, status="planned"),
@@ -46,7 +50,8 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="OpsPilot API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="OpsPilot API", version="0.2.0", lifespan=lifespan)
+app.add_middleware(PrometheusMetricsMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(settings.cors_origins),
@@ -82,6 +87,13 @@ def get_current_user(
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok", "service": "opspilot-backend"}
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    # Prometheus exposition format. Unauthenticated by design so Prometheus
+    # can scrape it — keep the backend port on a trusted network only.
+    return metrics_response()
 
 
 @app.post("/api/auth/register", response_model=TokenOut, status_code=status.HTTP_201_CREATED)
@@ -124,14 +136,31 @@ def me(current_user: User = Depends(get_current_user)) -> UserOut:
     return UserOut.model_validate(current_user)
 
 
+def monitoring_summary() -> MonitoringSummaryOut:
+    return build_summary(PrometheusClient(base_url=settings.prometheus_url))
+
+
+@app.get("/api/monitoring/summary", response_model=MonitoringSummaryOut)
+def get_monitoring_summary(
+    _current_user: User = Depends(get_current_user),
+) -> MonitoringSummaryOut:
+    # Always 200: when Prometheus is unreachable the payload reports
+    # available=false with a reason instead of failing or faking numbers.
+    return monitoring_summary()
+
+
 @app.get("/api/overview", response_model=OverviewOut)
 def overview(_current_user: User = Depends(get_current_user)) -> OverviewOut:
-    # Honest empty state: no collectors are wired up yet (Phase 2+),
-    # so counts are genuinely zero rather than sample data.
+    summary = monitoring_summary()
+    services = (
+        sum(1 for target in summary.targets if target.health == "up")
+        if summary.available
+        else 0
+    )
     return OverviewOut(
-        services=0,
-        incidents=0,
-        alerts=0,
-        phase="Phase 1 – Foundation",
+        services=services,
+        incidents=0,  # Incident management arrives in Phase 4.
+        alerts=len(summary.alerts),
+        phase="Phase 2 – Monitoring",
         modules=MODULES,
     )

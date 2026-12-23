@@ -1,0 +1,43 @@
+# OpsPilot Phase 2 — Prometheus alert rules.
+#
+# These mirror the thresholds OpsPilot evaluates itself in
+# backend/app/monitoring.py (CPU > 80%, memory > 85%, disk > 90%,
+# any target down). There is no Alertmanager yet, so firing rules are
+# visible in the Prometheus UI (http://localhost:9090/alerts) and the
+# same conditions surface as alerts in the OpsPilot dashboard.
+# Notification channels arrive with the notification engine (Phase 4).
+
+groups:
+  - name: opspilot-thresholds
+    rules:
+      - alert: TargetDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Scrape target {{ $labels.job }} ({{ $labels.instance }}) is down"
+
+      - alert: HostHighCpu
+        expr: 100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100) > 80
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host CPU usage above 80% (currently {{ $value | printf \"%.1f\" }}%)"
+
+      - alert: HostHighMemory
+        expr: 100 * (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 85
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host memory usage above 85% (currently {{ $value | printf \"%.1f\" }}%)"
+
+      - alert: HostHighDisk
+        expr: max(100 * (1 - (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}))) > 90
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host disk usage above 90% (currently {{ $value | printf \"%.1f\" }}%)"

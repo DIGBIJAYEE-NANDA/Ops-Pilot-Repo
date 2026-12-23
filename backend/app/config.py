@@ -20,6 +20,10 @@ class Settings:
     jwt_secret: str = os.getenv("JWT_SECRET", "dev-only-change-me")
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = int(os.getenv("JWT_EXPIRE_MINUTES", "1440"))
+    # Prometheus HTTP API base URL. Default matches the Compose service name;
+    # for local dev without Docker, point it at a reachable Prometheus or
+    # leave it — the monitoring summary reports "unavailable" gracefully.
+    prometheus_url: str = os.getenv("PROMETHEUS_URL", "http://prometheus:9090")
     cors_origins: tuple[str, ...] = tuple(
         origin.strip()
         for origin in os.getenv(
