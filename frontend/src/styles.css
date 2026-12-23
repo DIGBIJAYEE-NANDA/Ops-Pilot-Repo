@@ -178,3 +178,45 @@ button, input { font: inherit; }
 }
 .container-table th { color: var(--muted); font-size: 0.85rem; }
 .container-table tbody tr:last-child td { border-bottom: 0; }
+
+/* Phase 3 logs explorer */
+.log-controls {
+  display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0.75rem 0;
+}
+.log-controls input, .log-controls select {
+  background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+  padding: 0.55rem 0.8rem; color: var(--text);
+}
+.log-controls input:focus, .log-controls select:focus {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+.log-cid-input { flex: 1 1 320px; }
+.log-demo { padding: 0.55rem 1rem; }
+.log-list {
+  list-style: none; margin: 0.75rem 0 1.5rem; padding: 0;
+  display: grid; gap: 0.5rem;
+}
+.log-entry {
+  display: flex; align-items: baseline; gap: 0.7rem; flex-wrap: wrap;
+  background: var(--panel); border: 1px solid var(--border);
+  border-left: 3px solid var(--border);
+  border-radius: 10px; padding: 0.6rem 0.9rem; font-size: 0.92rem;
+}
+.log-entry.level-error, .log-entry.level-critical {
+  border-left-color: var(--danger);
+}
+.log-entry.level-warning { border-left-color: #fbbf24; }
+.log-entry.level-info { border-left-color: var(--accent); }
+.log-time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.log-service { color: var(--accent); }
+.log-message { flex: 1 1 260px; }
+.log-cid { font-family: ui-monospace, monospace; word-break: break-all; }
+.level-pill {
+  border-radius: 999px; padding: 0.05rem 0.55rem; font-size: 0.72rem;
+  text-transform: uppercase; letter-spacing: 0.04em;
+  border: 1px solid var(--border); color: var(--muted);
+}
+.level-pill.error, .level-pill.critical { color: var(--danger); border-color: rgba(248, 113, 113, 0.55); }
+.level-pill.warning { color: #fbbf24; border-color: rgba(251, 191, 36, 0.5); }
+.level-pill.info { color: var(--accent); }
+.demo-tag { color: #fbbf24; font-size: 0.78rem; text-transform: uppercase; }

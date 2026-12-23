@@ -1,4 +1,4 @@
-# OpsPilot — local development stack (Phase 2: Monitoring)
+# OpsPilot — local development stack (Phase 3: Log intelligence)
 #
 # Ports:
 #   frontend      http://localhost:8080
@@ -9,6 +9,7 @@
 #   grafana       http://localhost:3000  (admin login from .env, dev default)
 #   node-exporter http://localhost:9100/metrics
 #   cadvisor      http://localhost:8081  (container metrics UI)
+#   opensearch    http://localhost:9200  (centralised logs; DEV-ONLY, see below)
 #
 # The defaults below are LOCAL-DEV ONLY. Override them in a .env file
 # (see .env.example) before running this anywhere shared.
@@ -37,6 +38,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:-dev-only-change-me}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://localhost:5173}
       PROMETHEUS_URL: ${PROMETHEUS_URL:-http://prometheus:9090}
+      OPENSEARCH_URL: ${OPENSEARCH_URL:-http://opensearch:9200}
+      LOG_SHIPPING_ENABLED: ${LOG_SHIPPING_ENABLED:-true}
     ports:
       - "8000:8000"
     depends_on:
@@ -45,6 +48,11 @@ services:
       # Started, not healthy: the backend reports monitoring as
       # "unavailable" until Prometheus answers, so it must never block.
       prometheus:
+        condition: service_started
+      # Started, not healthy: OpenSearch boots slowly and the backend
+      # reports log APIs as unavailable/503 until it answers. It must
+      # never block backend or frontend startup (CI smoke test included).
+      opensearch:
         condition: service_started
 
   frontend:
@@ -122,7 +130,39 @@ services:
     depends_on:
       - prometheus
 
+  # --- Phase 3 log intelligence -------------------------------------------
+  # DEV-ONLY CONFIGURATION: the security plugin is disabled, so anyone who
+  # can reach port 9200 has full access to the logs. That is acceptable on
+  # a developer machine / CI runner only — NEVER run this configuration
+  # anywhere shared or production; enable security + TLS + auth first.
+  # Heap is capped at 512 MB; expect ~1-1.5 GB total RAM for this service.
+  opensearch:
+    image: opensearchproject/opensearch:2.18.0
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+      bootstrap.memory_lock: "true"
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    ports:
+      - "9200:9200"
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
 volumes:
   postgres_data:
   prometheus_data:
   grafana_data:
+  opensearch_data:

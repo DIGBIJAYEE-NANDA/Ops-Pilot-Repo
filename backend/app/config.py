@@ -24,6 +24,15 @@ class Settings:
     # for local dev without Docker, point it at a reachable Prometheus or
     # leave it — the monitoring summary reports "unavailable" gracefully.
     prometheus_url: str = os.getenv("PROMETHEUS_URL", "http://prometheus:9090")
+    # OpenSearch HTTP API base URL (Phase 3 log intelligence). Default
+    # matches the Compose service name; without Docker the log APIs report
+    # "unavailable" / 503 honestly instead of pretending to store logs.
+    opensearch_url: str = os.getenv("OPENSEARCH_URL", "http://opensearch:9200")
+    # Best-effort shipping of the backend's own request logs to OpenSearch.
+    # Never blocks or fails a request; disable in tests / low-RAM setups.
+    log_shipping_enabled: bool = os.getenv(
+        "LOG_SHIPPING_ENABLED", "true"
+    ).strip().lower() in ("1", "true", "yes", "on")
     cors_origins: tuple[str, ...] = tuple(
         origin.strip()
         for origin in os.getenv(

@@ -148,3 +148,87 @@ export function fetchMonitoring(token: string): Promise<MonitoringSummary> {
     headers: { Authorization: `Bearer ${token}` },
   });
 }
+
+// --- Phase 3 log intelligence ----------------------------------------------
+
+export interface LogEntry {
+  timestamp: string;
+  service: string;
+  level: string;
+  message: string;
+  correlation_id: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface LogSearchResult {
+  available: boolean;
+  reason: string | null;
+  opensearch_url: string;
+  entries: LogEntry[];
+}
+
+export interface CorrelationTimeline {
+  available: boolean;
+  reason: string | null;
+  opensearch_url: string;
+  correlation_id: string;
+  entries: LogEntry[];
+  summary: {
+    correlation_id: string;
+    total_entries: number;
+    services: string[];
+    error_count: number;
+    warning_count: number;
+    first_timestamp: string | null;
+    last_timestamp: string | null;
+    duration_ms: number | null;
+  };
+}
+
+export interface DemoScenario {
+  scenario: string;
+  correlation_id: string;
+  entries_indexed: number;
+  message: string;
+}
+
+export interface LogSearchFilters {
+  q?: string;
+  service?: string;
+  level?: string;
+  correlationId?: string;
+}
+
+export function searchLogs(
+  token: string,
+  filters: LogSearchFilters,
+): Promise<LogSearchResult> {
+  const params = new URLSearchParams();
+  if (filters.q) params.set("q", filters.q);
+  if (filters.service) params.set("service", filters.service);
+  if (filters.level) params.set("level", filters.level);
+  if (filters.correlationId)
+    params.set("correlation_id", filters.correlationId);
+  const query = params.toString();
+  return request<LogSearchResult>(
+    `/api/logs/search${query ? `?${query}` : ""}`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+}
+
+export function fetchCorrelationTimeline(
+  token: string,
+  correlationId: string,
+): Promise<CorrelationTimeline> {
+  return request<CorrelationTimeline>(
+    `/api/logs/correlation/${encodeURIComponent(correlationId)}`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+}
+
+export function runDemoScenario(token: string): Promise<DemoScenario> {
+  return request<DemoScenario>("/api/logs/demo-scenario", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+}

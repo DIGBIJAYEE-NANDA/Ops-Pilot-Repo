@@ -1,24 +1,43 @@
-"""OpsPilot API — Phase 2 (Monitoring) slice.
+"""OpsPilot API — Phase 3 (Log intelligence) slice.
 
-Provides health, JWT authentication, Prometheus metrics for the backend
-itself (GET /metrics) and a monitoring summary read from Prometheus
-(host + container metrics, scrape targets, threshold alerts). When
-Prometheus is unreachable the summary says so; nothing fabricates data.
+Provides health, JWT authentication, Prometheus metrics/monitoring
+(Phase 2) and centralised logs in OpenSearch with correlation-ID search
+and cross-service timelines (Phase 3). Every request carries a
+correlation ID. When Prometheus/OpenSearch are unreachable the APIs say
+so honestly; nothing fabricates data.
 """
 
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .config import settings
 from .database import Base, engine, get_db
+from .logs import (
+    CorrelationMiddleware,
+    OpenSearchClient,
+    OpenSearchError,
+    build_search_body,
+    default_client,
+    demo_scenario_entries,
+    entry_to_document,
+    new_correlation_id,
+    summarise_timeline,
+)
 from .metrics import PrometheusMetricsMiddleware, metrics_response
 from .models import User
 from .monitoring import PrometheusClient, build_summary
 from .schemas import (
+    CorrelationTimelineOut,
+    DemoScenarioOut,
+    LogBatchIn,
+    LogEntryIn,
+    LogIngestOut,
+    LogLevel,
+    LogSearchOut,
     LoginRequest,
     ModuleStatus,
     MonitoringSummaryOut,
@@ -35,7 +54,7 @@ MODULES: list[ModuleStatus] = [
     ModuleStatus(name="Docker monitoring", function="Container health and resource usage", phase=2, status="in_progress"),
     ModuleStatus(name="Kubernetes monitoring", function="Pod, deployment and node health", phase=5, status="planned"),
     ModuleStatus(name="Database monitoring", function="Connections, queries and availability", phase=2, status="planned"),
-    ModuleStatus(name="Log intelligence", function="Centralised logs and correlation IDs", phase=3, status="planned"),
+    ModuleStatus(name="Log intelligence", function="Centralised logs and correlation IDs", phase=3, status="in_progress"),
     ModuleStatus(name="Incident management", function="Alerts, ownership and resolution", phase=4, status="planned"),
     ModuleStatus(name="AI-powered RCA", function="Evidence-based root-cause suggestions", phase=5, status="planned"),
     ModuleStatus(name="Notification engine", function="Email and other alert channels", phase=4, status="planned"),
@@ -50,14 +69,16 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="OpsPilot API", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="OpsPilot API", version="0.3.0", lifespan=lifespan)
 app.add_middleware(PrometheusMetricsMiddleware)
+app.add_middleware(CorrelationMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(settings.cors_origins),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Correlation-ID"],
 )
 
 
@@ -161,6 +182,130 @@ def overview(_current_user: User = Depends(get_current_user)) -> OverviewOut:
         services=services,
         incidents=0,  # Incident management arrives in Phase 4.
         alerts=len(summary.alerts),
-        phase="Phase 2 – Monitoring",
+        phase="Phase 3 – Log intelligence",
         modules=MODULES,
+    )
+
+
+# --- Phase 3 log intelligence ----------------------------------------------
+
+
+def get_opensearch_client() -> OpenSearchClient:
+    return default_client()
+
+
+@app.post(
+    "/api/logs/ingest",
+    response_model=LogIngestOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def ingest_logs(
+    payload: LogBatchIn | LogEntryIn,
+    _current_user: User = Depends(get_current_user),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+) -> LogIngestOut:
+    """Ingest one log entry or a batch ({"entries": [...]}) from any service."""
+    entries = payload.entries if isinstance(payload, LogBatchIn) else [payload]
+    documents = [entry_to_document(entry) for entry in entries]
+    try:
+        indexed = client.index_entries(documents)
+    except OpenSearchError as exc:
+        # Honest failure: nothing was stored, say so with 503.
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    correlation_ids = sorted(
+        {doc["correlation_id"] for doc in documents if doc.get("correlation_id")}
+    )
+    return LogIngestOut(indexed=indexed, correlation_ids=correlation_ids)
+
+
+@app.get("/api/logs/search", response_model=LogSearchOut)
+def search_logs(
+    q: str | None = Query(default=None, max_length=500),
+    service: str | None = Query(default=None, max_length=128),
+    level: LogLevel | None = None,
+    correlation_id: str | None = Query(default=None, max_length=128),
+    limit: int = Query(default=50, ge=1, le=200),
+    _current_user: User = Depends(get_current_user),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+) -> LogSearchOut:
+    # Always 200: unavailable OpenSearch is reported, never faked.
+    body = build_search_body(
+        q=q,
+        service=service,
+        level=level.value if level else None,
+        correlation_id=correlation_id,
+        limit=limit,
+    )
+    try:
+        entries = client.search(body)
+    except OpenSearchError as exc:
+        return LogSearchOut(
+            available=False, reason=str(exc),
+            opensearch_url=client.base_url, entries=[],
+        )
+    return LogSearchOut(
+        available=True, reason=None, opensearch_url=client.base_url, entries=entries
+    )
+
+
+@app.get(
+    "/api/logs/correlation/{correlation_id}",
+    response_model=CorrelationTimelineOut,
+)
+def correlation_timeline(
+    correlation_id: str,
+    _current_user: User = Depends(get_current_user),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+) -> CorrelationTimelineOut:
+    """Cross-service timeline for one correlation ID, oldest first."""
+    body = build_search_body(correlation_id=correlation_id, limit=200, ascending=True)
+    try:
+        found = client.search(body)
+    except OpenSearchError as exc:
+        entries, summary = summarise_timeline(correlation_id, [])
+        return CorrelationTimelineOut(
+            available=False, reason=str(exc), opensearch_url=client.base_url,
+            correlation_id=correlation_id, entries=entries, summary=summary,
+        )
+    entries, summary = summarise_timeline(correlation_id, found)
+    return CorrelationTimelineOut(
+        available=True, reason=None, opensearch_url=client.base_url,
+        correlation_id=correlation_id, entries=entries, summary=summary,
+    )
+
+
+@app.post(
+    "/api/logs/demo-scenario",
+    response_model=DemoScenarioOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def demo_scenario(
+    _current_user: User = Depends(get_current_user),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+) -> DemoScenarioOut:
+    """Seed the clearly-labelled payment API 504 demo across services.
+
+    Demo data for walkthroughs/interviews: every entry carries
+    metadata.demo=true. Returns the correlation ID to open as a timeline.
+    """
+    correlation_id = new_correlation_id()
+    documents = [
+        entry_to_document(entry) for entry in demo_scenario_entries(correlation_id)
+    ]
+    try:
+        indexed = client.index_entries(documents)
+    except OpenSearchError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    return DemoScenarioOut(
+        scenario="payment_504",
+        correlation_id=correlation_id,
+        entries_indexed=indexed,
+        message=(
+            "Demo scenario ingested (metadata.demo=true). Open "
+            f"/api/logs/correlation/{correlation_id} for the timeline."
+        ),
     )

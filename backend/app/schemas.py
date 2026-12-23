@@ -1,4 +1,6 @@
 from datetime import datetime
+from enum import Enum
+from typing import Any
 
 from pydantic import BaseModel, EmailStr, Field
 
@@ -90,3 +92,75 @@ class MonitoringSummaryOut(BaseModel):
     containers: list[ContainerMetric]
     alerts: list[MonitoringAlert]
     thresholds: MonitoringThresholds
+
+
+# --- Phase 3 log intelligence ---------------------------------------------
+
+
+class LogLevel(str, Enum):
+    debug = "debug"
+    info = "info"
+    warning = "warning"
+    error = "error"
+    critical = "critical"
+
+
+class LogEntryIn(BaseModel):
+    service: str = Field(min_length=1, max_length=128)
+    level: LogLevel
+    message: str = Field(min_length=1, max_length=4000)
+    correlation_id: str | None = Field(default=None, max_length=128)
+    timestamp: datetime | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class LogBatchIn(BaseModel):
+    entries: list[LogEntryIn] = Field(min_length=1, max_length=100)
+
+
+class LogEntryOut(BaseModel):
+    timestamp: datetime
+    service: str
+    level: LogLevel
+    message: str
+    correlation_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class LogIngestOut(BaseModel):
+    indexed: int
+    correlation_ids: list[str]
+
+
+class LogSearchOut(BaseModel):
+    available: bool
+    reason: str | None = None
+    opensearch_url: str
+    entries: list[LogEntryOut]
+
+
+class CorrelationSummary(BaseModel):
+    correlation_id: str
+    total_entries: int
+    services: list[str]  # in first-appearance order along the timeline
+    error_count: int
+    warning_count: int
+    first_timestamp: datetime | None = None
+    last_timestamp: datetime | None = None
+    duration_ms: float | None = None
+
+
+class CorrelationTimelineOut(BaseModel):
+    available: bool
+    reason: str | None = None
+    opensearch_url: str
+    correlation_id: str
+    entries: list[LogEntryOut]
+    summary: CorrelationSummary
+
+
+class DemoScenarioOut(BaseModel):
+    scenario: str
+    correlation_id: str
+    entries_indexed: int
+    message: str

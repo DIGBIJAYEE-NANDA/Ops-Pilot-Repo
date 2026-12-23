@@ -227,18 +227,18 @@ def test_summary_graceful_unavailable_without_prometheus(client):
     }
 
 
-def test_overview_phase2_counts(client):
+def test_overview_phase3_counts(client):
     token = _token(client)
     response = client.get(
         "/api/overview", headers={"Authorization": f"Bearer {token}"}
     )
     assert response.status_code == 200
     body = response.json()
-    assert body["phase"] == "Phase 2 – Monitoring"
+    assert body["phase"] == "Phase 3 – Log intelligence"
     # Prometheus is unreachable in tests: honest zeros, not sample data.
     assert body["services"] == 0
     assert body["alerts"] == 0
     statuses = {m["name"]: m["status"] for m in body["modules"]}
     assert statuses["Infrastructure monitoring"] == "in_progress"
     assert statuses["Docker monitoring"] == "in_progress"
-    assert statuses["Log intelligence"] == "planned"
+    assert statuses["Log intelligence"] == "in_progress"

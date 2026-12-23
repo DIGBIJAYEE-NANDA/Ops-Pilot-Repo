@@ -11,11 +11,11 @@ relevant infrastructure metrics, map downstream dependencies, build an
 incident timeline, and suggest the most likely root cause with supporting
 evidence.
 
-## Status: Phase 2 – Monitoring (this slice)
+## Status: Phase 3 – Log intelligence (this slice)
 
-Phase 1 (Foundation) is complete and verified end to end in GitHub Actions
-CI: backend tests, frontend build, and a Docker Compose smoke test against
-PostgreSQL.
+Phases 1 (Foundation) and 2 (Monitoring) are complete and verified end to
+end in GitHub Actions CI: backend tests, frontend build, and a Docker
+Compose smoke test against PostgreSQL + the monitoring stack.
 
 What works now:
 
@@ -39,12 +39,31 @@ What works now:
 - Honest degradation: if Prometheus is unreachable, the summary returns
   `available: false` with a reason and the dashboard shows an unavailable
   state — numbers are never faked
+- **Log intelligence**: OpenSearch (single node, daily
+  `opspilot-logs-YYYY.MM.DD` indices with explicit mappings) stores
+  centralised logs. Every backend request carries a correlation ID
+  (accepted from `X-Correlation-ID` or generated, echoed on the response),
+  emits a structured JSON log line, and ships it to OpenSearch
+  best-effort without ever blocking the request
+- `POST /api/logs/ingest` accepts one entry or a batch from any service;
+  `GET /api/logs/search` filters by text/service/level/correlation ID;
+  `GET /api/logs/correlation/{id}` reconstructs the cross-service
+  timeline (ordered entries, services involved, error/warning counts,
+  span). If OpenSearch is down, reads report `available: false` and
+  writes return an honest 503 — stored data is never pretended
+- `POST /api/logs/demo-scenario` seeds the payment API 504 walkthrough
+  (api-gateway → payment-api → order-service → database timeout) under one
+  correlation ID, clearly marked `metadata.demo=true`, for interviews
+- The dashboard's Logs explorer searches/filters logs, opens correlation
+  timelines, and runs the demo with one click
 
-Not yet built: log intelligence (Phase 3), incident management and
-notifications (Phase 4 — so alerts are visible in OpsPilot/Prometheus but
-not yet emailed anywhere; there is no Alertmanager yet), AI RCA and
-Kubernetes/CI-CD (Phase 5). Database monitoring (a PostgreSQL exporter) is
-also still to come, so that module remains "planned".
+Not yet built: incident management and notifications (Phase 4 — so alerts
+are visible in OpsPilot/Prometheus but not yet emailed anywhere; there is
+no Alertmanager yet), AI RCA and Kubernetes/CI-CD (Phase 5). Database
+monitoring (a PostgreSQL exporter) is also still to come, so that module
+remains "planned". The Phase 5 RCA will build on the Phase 3 correlation
+timeline: failed request → correlation ID → cross-service logs → metrics
+→ evidence-backed root cause.
 
 ## Architecture
 
@@ -67,10 +86,19 @@ Zero-cost stack: React + Vite, Python FastAPI, PostgreSQL, Prometheus,
 Grafana, OpenSearch, Docker, Minikube, Ollama, GitHub Actions, Terraform.
 
 > **RAM note:** Prometheus, Grafana, node-exporter and cAdvisor add a few
-> hundred MB on top of Phase 1. OpenSearch, Kubernetes (Minikube) and local
-> AI (Ollama) can consume considerable RAM, especially on an Intel Mac.
-> Introduce them gradually in their phases instead of running everything
-> simultaneously.
+> hundred MB on top of Phase 1. OpenSearch is the heavy one: heap is capped
+> at 512 MB in Compose, but expect roughly 1–1.5 GB total for the service,
+> and it can take 30–60 s to become ready. Kubernetes (Minikube) and local
+> AI (Ollama) will add more. Introduce them gradually, especially on an
+> Intel Mac, instead of running everything simultaneously. The backend
+> never waits for OpenSearch health, so a slow or failed OpenSearch cannot
+> block the rest of the stack — log APIs just report unavailable/503.
+>
+> **OpenSearch security warning:** the Compose OpenSearch runs with its
+> security plugin **disabled** (`DISABLE_SECURITY_PLUGIN=true`) for local
+> development only. Anyone who can reach port 9200 has full access to the
+> logs. Never run this configuration anywhere shared or in production;
+> enable security, TLS and authentication first.
 >
 > **cAdvisor / Mac caveat:** cAdvisor needs privileged access and host
 > mounts (`/`, `/sys`, `/var/lib/docker`, …) to read container stats. On a
@@ -106,10 +134,12 @@ docker compose up --build
 - Grafana: <http://localhost:3000> (log in with `GRAFANA_ADMIN_USER` /
   `GRAFANA_ADMIN_PASSWORD` from `.env`; Prometheus datasource is provisioned
   automatically)
+- OpenSearch: <http://localhost:9200> (dev-only, security disabled — see
+  the warning above; indices are `opspilot-logs-YYYY.MM.DD`)
 - node-exporter: <http://localhost:9100/metrics>
 - cAdvisor: <http://localhost:8081>
 - PostgreSQL: `localhost:5432` (data persists in the `postgres_data` volume;
-  Prometheus and Grafana data persist in `prometheus_data` / `grafana_data`)
+  Prometheus/Grafana/OpenSearch data persist in their named volumes)
 
 Host CPU/container values use `rate(...[2m])`, so they can show "no data
 yet" for the first minute after startup while Prometheus collects samples.
@@ -141,10 +171,13 @@ npm run dev   # http://localhost:5173
 The frontend calls `VITE_API_URL` (default `http://localhost:8000`). To point
 it elsewhere: `VITE_API_URL=http://localhost:9000 npm run dev`.
 
-Without Docker there is no Prometheus, so the dashboard's monitoring panel
-shows the honest "unavailable" state (the backend looks for Prometheus at
-`PROMETHEUS_URL`, default `http://prometheus:9090`). Point `PROMETHEUS_URL`
-at any reachable Prometheus to light the panel up.
+Without Docker there is no Prometheus or OpenSearch, so the dashboard's
+monitoring and logs panels show the honest "unavailable" state (the
+backend looks for Prometheus at `PROMETHEUS_URL`, default
+`http://prometheus:9090`, and OpenSearch at `OPENSEARCH_URL`, default
+`http://opensearch:9200`). Point those at reachable instances to light the
+panels up. Correlation IDs and structured JSON request logs work either
+way; set `LOG_SHIPPING_ENABLED=false` to stop best-effort log shipping.
 
 ## Tests
 
@@ -158,10 +191,14 @@ python -m pytest -q
 Tests run against a throwaway SQLite database and cover health,
 register → login → me, duplicate registration, wrong-password rejection,
 `/api/overview` authentication, `/metrics` exposition, threshold-alert
-evaluation, Prometheus response parsing (mock transport), and the
-monitoring summary's graceful "unavailable" behaviour when Prometheus is
-down. GitHub Actions CI additionally runs the full Docker Compose stack
-(including Prometheus, node-exporter, cAdvisor and Grafana) as a smoke test.
+evaluation, Prometheus response parsing (mock transport), the monitoring
+summary's graceful "unavailable" behaviour, correlation-ID middleware,
+ingest validation, timeline aggregation, log search/correlation
+degradation, and the demo scenario against a fake OpenSearch transport.
+GitHub Actions CI additionally runs the full Docker Compose stack
+(including Prometheus, node-exporter, cAdvisor, Grafana and OpenSearch)
+as a smoke test. Note the CI smoke test does not wait for OpenSearch
+health, by design.
 
 Frontend production build check:
 
@@ -171,7 +208,7 @@ npm install
 npm run build
 ```
 
-## API (Phase 2)
+## API (Phase 3)
 
 | Method | Path                      | Auth | Description                              |
 | ------ | ------------------------- | ---- | ---------------------------------------- |
@@ -182,13 +219,19 @@ npm run build
 | GET    | `/api/auth/me`            | Yes  | Current user                             |
 | GET    | `/api/overview`           | Yes  | Targets-up / alert counts + modules      |
 | GET    | `/api/monitoring/summary` | Yes  | Host, targets, containers, alerts        |
+| POST   | `/api/logs/ingest`        | Yes  | Ingest one log entry or a batch          |
+| GET    | `/api/logs/search`        | Yes  | Search logs (q/service/level/correlation)|
+| GET    | `/api/logs/correlation/{id}` | Yes | Cross-service timeline for a correlation ID |
+| POST   | `/api/logs/demo-scenario` | Yes  | Seed the labelled payment 504 demo       |
 
 Passwords are hashed with PBKDF2-HMAC-SHA256 (stdlib, per-user salt);
 plaintext passwords are never stored. Configuration comes from environment
 variables: `DATABASE_URL`, `JWT_SECRET`, `JWT_EXPIRE_MINUTES`,
-`CORS_ORIGINS`, `PROMETHEUS_URL`, `GRAFANA_ADMIN_USER`,
-`GRAFANA_ADMIN_PASSWORD` (see `.env.example`). The committed defaults are
-local-development placeholders only.
+`CORS_ORIGINS`, `PROMETHEUS_URL`, `OPENSEARCH_URL`,
+`LOG_SHIPPING_ENABLED`, `GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`
+(see `.env.example`). The committed defaults are local-development
+placeholders only. Every response carries an `X-Correlation-ID` header;
+send one on requests to trace a call across services.
 
 Tables are created on startup for this MVP slice. **Next step:** Alembic
 migrations before the schema starts evolving further.
@@ -197,7 +240,7 @@ migrations before the schema starts evolving further.
 
 ```text
 opspilot-app/
-├── docker-compose.yml        # db + backend + frontend + monitoring stack
+├── docker-compose.yml        # db + backend + frontend + monitoring + OpenSearch
 ├── .env.example              # placeholder local-dev config
 ├── monitoring/
 │   ├── prometheus/
@@ -207,6 +250,7 @@ opspilot-app/
 ├── backend/
 │   ├── app/
 │   │   ├── main.py           # FastAPI app and routes
+│   │   ├── logs.py           # correlation IDs, structured logs, OpenSearch client
 │   │   ├── config.py         # env-based settings
 │   │   ├── database.py       # SQLAlchemy engine/session
 │   │   ├── metrics.py        # /metrics exposition + request middleware
@@ -229,7 +273,7 @@ opspilot-app/
 ## Roadmap
 
 1. **Foundation** — React dashboard, FastAPI backend, PostgreSQL, auth ✅
-2. **Monitoring** — Prometheus, Linux + Docker monitoring, threshold alerts ← *this slice*
-3. **Log intelligence** — OpenSearch, centralised ingestion, correlation-ID search
+2. **Monitoring** — Prometheus, Linux + Docker monitoring, threshold alerts ✅
+3. **Log intelligence** — OpenSearch, centralised ingestion, correlation-ID search ← *this slice*
 4. **Incident management** — incidents, timelines, dependency mapping, resolution tracking
 5. **AI and DevOps** — Ollama, evidence-backed RCA, Docker Compose + Kubernetes deployment, CI/CD

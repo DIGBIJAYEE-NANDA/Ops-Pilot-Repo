@@ -1,14 +1,20 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import {
+  CorrelationTimeline,
+  LogEntry,
+  LogSearchResult,
   MonitoringSummary,
   Overview,
   User,
+  fetchCorrelationTimeline,
   fetchMe,
   fetchMonitoring,
   fetchOverview,
   getToken,
   login,
   register,
+  runDemoScenario,
+  searchLogs,
   setToken,
 } from "./api";
 
@@ -265,6 +271,229 @@ function MonitoringPanel({ summary }: { summary: MonitoringSummary | null }) {
   );
 }
 
+function LogEntryRow({ entry }: { entry: LogEntry }) {
+  const demo = entry.metadata?.demo === true;
+  return (
+    <li className={`log-entry level-${entry.level}`}>
+      <span className="log-time">
+        {new Date(entry.timestamp).toLocaleTimeString()}
+      </span>
+      <span className={`level-pill ${entry.level}`}>{entry.level}</span>
+      <strong className="log-service">{entry.service}</strong>
+      <span className="log-message">
+        {entry.message}
+        {demo && <span className="demo-tag"> demo</span>}
+      </span>
+      {entry.correlation_id && (
+        <span className="muted small log-cid">{entry.correlation_id}</span>
+      )}
+    </li>
+  );
+}
+
+function LogsPanel() {
+  const [q, setQ] = useState("");
+  const [service, setService] = useState("");
+  const [level, setLevel] = useState("");
+  const [correlationId, setCorrelationId] = useState("");
+  const [result, setResult] = useState<LogSearchResult | null>(null);
+  const [timeline, setTimeline] = useState<CorrelationTimeline | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const search = useCallback(async () => {
+    const token = getToken();
+    if (!token) return;
+    setBusy(true);
+    setError(null);
+    try {
+      setResult(
+        await searchLogs(token, {
+          q: q.trim() || undefined,
+          service: service.trim() || undefined,
+          level: level || undefined,
+        }),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Log search failed.");
+    } finally {
+      setBusy(false);
+    }
+  }, [q, service, level]);
+
+  useEffect(() => {
+    void search();
+    // Initial load only; filters apply via the Search button.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function loadTimeline(id: string) {
+    const token = getToken();
+    if (!token || !id.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      setTimeline(await fetchCorrelationTimeline(token, id.trim()));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Timeline lookup failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function demo() {
+    const token = getToken();
+    if (!token) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const scenario = await runDemoScenario(token);
+      setCorrelationId(scenario.correlation_id);
+      setTimeline(
+        await fetchCorrelationTimeline(token, scenario.correlation_id),
+      );
+      await search();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Demo scenario failed — is OpenSearch running?",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const unavailable =
+    (result && !result.available) || (timeline && !timeline.available);
+
+  return (
+    <>
+      <p className="muted small">
+        Centralised logs from OpenSearch. Search across services, or open one
+        correlation ID to see the cross-service timeline. The demo seeds a
+        clearly-labelled payment API 504 scenario (metadata.demo=true).
+      </p>
+      <div className="log-controls">
+        <input
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder="Search message text…"
+          aria-label="Search message text"
+        />
+        <input
+          value={service}
+          onChange={(e) => setService(e.target.value)}
+          placeholder="Service (e.g. payment-api)"
+          aria-label="Service filter"
+        />
+        <select
+          value={level}
+          onChange={(e) => setLevel(e.target.value)}
+          aria-label="Level filter"
+        >
+          <option value="">All levels</option>
+          <option value="debug">debug</option>
+          <option value="info">info</option>
+          <option value="warning">warning</option>
+          <option value="error">error</option>
+          <option value="critical">critical</option>
+        </select>
+        <button
+          type="button"
+          className="ghost"
+          onClick={() => void search()}
+          disabled={busy}
+        >
+          Search
+        </button>
+        <button
+          type="button"
+          className="primary log-demo"
+          onClick={() => void demo()}
+          disabled={busy}
+        >
+          Run payment 504 demo
+        </button>
+      </div>
+      <div className="log-controls">
+        <input
+          value={correlationId}
+          onChange={(e) => setCorrelationId(e.target.value)}
+          placeholder="Correlation ID…"
+          aria-label="Correlation ID"
+          className="log-cid-input"
+        />
+        <button
+          type="button"
+          className="ghost"
+          onClick={() => void loadTimeline(correlationId)}
+          disabled={busy || !correlationId.trim()}
+        >
+          Open timeline
+        </button>
+      </div>
+
+      {error && (
+        <div className="error banner" role="alert">
+          {error}
+        </div>
+      )}
+      {unavailable && (
+        <div className="error banner" role="alert">
+          Logs unavailable — OpenSearch could not be reached at{" "}
+          {(result?.opensearch_url ?? timeline?.opensearch_url) || ""}.{" "}
+          {result?.reason ?? timeline?.reason ?? ""} Start the full stack
+          with Docker Compose to enable Phase 3 log intelligence; no log
+          lines are shown rather than invented ones.
+        </div>
+      )}
+
+      {timeline?.available && (
+        <section aria-label="Correlation timeline">
+          <h4>Timeline — {timeline.correlation_id}</h4>
+          <p className="muted small">
+            {timeline.summary.total_entries} entries · services:{" "}
+            {timeline.summary.services.join(" → ") || "none"} ·{" "}
+            {timeline.summary.error_count} errors ·{" "}
+            {timeline.summary.warning_count} warnings
+            {timeline.summary.duration_ms !== null &&
+              ` · span ${timeline.summary.duration_ms.toFixed(0)}ms`}
+          </p>
+          {timeline.entries.length === 0 ? (
+            <p className="muted">No log entries found for this correlation ID.</p>
+          ) : (
+            <ol className="log-list timeline">
+              {timeline.entries.map((entry, index) => (
+                <LogEntryRow key={`${entry.timestamp}-${index}`} entry={entry} />
+              ))}
+            </ol>
+          )}
+        </section>
+      )}
+
+      {result?.available && (
+        <section aria-label="Log search results">
+          <h4>Recent logs</h4>
+          {result.entries.length === 0 ? (
+            <p className="muted">
+              No log entries match yet. Ingest logs via POST /api/logs/ingest
+              or run the payment 504 demo.
+            </p>
+          ) : (
+            <ul className="log-list">
+              {result.entries.map((entry, index) => (
+                <LogEntryRow key={`${entry.timestamp}-${index}`} entry={entry} />
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
+      {!result && !error && <p className="muted">Loading logs…</p>}
+    </>
+  );
+}
+
 function Dashboard({
   user,
   onLogout,
@@ -308,7 +537,7 @@ function Dashboard({
         <div className="brand">
           <span className="brand-mark" aria-hidden="true" />
           <span className="brand-name">OpsPilot</span>
-          <span className="phase-pill">{overview?.phase ?? "Phase 2"}</span>
+          <span className="phase-pill">{overview?.phase ?? "Phase 3"}</span>
         </div>
         <div className="topbar-right">
           <span className="user-label">
@@ -333,10 +562,10 @@ function Dashboard({
           </button>
         </div>
         <p className="muted">
-          Live monitoring from Prometheus: host metrics from node-exporter,
-          container metrics from cAdvisor, and threshold alerts evaluated by
-          OpsPilot. If Prometheus is unreachable, the panel below says so
-          instead of showing invented numbers.
+          Live monitoring from Prometheus and centralised logs from
+          OpenSearch, correlated across services by correlation ID. If a
+          data source is unreachable, its panel says so instead of showing
+          invented data.
         </p>
 
         {error && (
@@ -365,6 +594,9 @@ function Dashboard({
 
         <h3>Monitoring</h3>
         <MonitoringPanel summary={monitoring} />
+
+        <h3>Logs explorer</h3>
+        <LogsPanel />
 
         <h3>Core modules</h3>
         <section className="module-grid">
