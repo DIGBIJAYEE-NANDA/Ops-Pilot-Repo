@@ -1,0 +1,20 @@
+# Secrets / local config
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.db
+
+# Node / frontend
+node_modules/
+dist/
+.npm
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
