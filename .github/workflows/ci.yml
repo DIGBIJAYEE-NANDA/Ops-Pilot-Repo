@@ -75,7 +75,7 @@ jobs:
         run: |
           curl -fsS -X POST http://localhost:8000/api/auth/register \
             -H "Content-Type: application/json" \
-            -d '{"email":"ci@opspilot.local","password":"ci-test-password","full_name":"CI User"}' \
+            -d '{"email":"ci@example.com","password":"ci-test-password","full_name":"CI User"}' \
             | grep -q access_token
           echo "Registration returned a JWT"
       - name: Check the frontend is served
