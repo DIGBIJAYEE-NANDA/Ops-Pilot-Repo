@@ -57,6 +57,16 @@ export interface MonitoringAlert {
   threshold: number | null;
 }
 
+export interface DatabaseMetrics {
+  available: boolean;
+  up: boolean | null;
+  active_connections: number | null;
+  max_connections: number | null;
+  database_size_bytes: number | null;
+  transactions_per_second: number | null;
+  cache_hit_ratio_percent: number | null;
+}
+
 export interface MonitoringSummary {
   available: boolean;
   reason: string | null;
@@ -71,6 +81,7 @@ export interface MonitoringSummary {
     memory_percent: number;
     disk_percent: number;
   };
+  database: DatabaseMetrics;
 }
 
 const TOKEN_KEY = "opspilot_token";
@@ -382,6 +393,69 @@ export function runIncidentDemo(token: string): Promise<IncidentDemo> {
 
 export function fetchServiceGraph(token: string): Promise<ServiceGraph> {
   return request<ServiceGraph>("/api/services/graph", {
+    headers: authHeaders(token),
+  });
+}
+
+// --- Phase 5 AI RCA ---------------------------------------------------------
+
+export interface RcaEvidenceItem {
+  kind: string;
+  title: string;
+  detail: string;
+  service: string | null;
+  timestamp: string | null;
+}
+
+export interface RcaCandidate {
+  service: string;
+  score: number;
+  confidence: string;
+  reasons: string[];
+  suggested_checks: string[];
+}
+
+export interface RcaReport {
+  id: number | null;
+  incident_id: number | null;
+  correlation_id: string | null;
+  generated_at: string;
+  method: string; // "heuristic" | "heuristic+ollama"
+  summary: string;
+  most_likely_cause: string;
+  candidates: RcaCandidate[];
+  evidence: RcaEvidenceItem[];
+  logs_available: boolean;
+  log_entries_considered: number;
+  monitoring_available: boolean;
+  llm: {
+    enabled: boolean;
+    used: boolean;
+    model: string | null;
+    status: string;
+    narrative: string | null;
+    error: string | null;
+  };
+  limitations: string[];
+}
+
+export function generateIncidentRca(
+  token: string,
+  incidentId: number,
+  useLlm: boolean | null,
+): Promise<RcaReport> {
+  return request<RcaReport>(`/api/incidents/${incidentId}/rca`, {
+    method: "POST",
+    headers: authHeaders(token),
+    body: JSON.stringify({ use_llm: useLlm }),
+  });
+}
+
+export function fetchIncidentRca(
+  token: string,
+  incidentId: number,
+): Promise<RcaReport[]> {
+  return request<RcaReport[]>(`/api/incidents/${incidentId}/rca`, {
     headers: authHeaders(token),
   });
 }

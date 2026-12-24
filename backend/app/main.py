@@ -1,12 +1,13 @@
-"""OpsPilot API — Phase 4 (Incident management) slice.
+"""OpsPilot API — Phase 5 (AI RCA + DevOps) slice.
 
 Provides health, JWT authentication, Prometheus metrics/monitoring
 (Phase 2), centralised logs in OpenSearch with correlation-ID search
 and cross-service timelines (Phase 3), and incidents with lifecycle
 timelines, service dependency mapping and resolution tracking
-(Phase 4). Every request carries a correlation ID. When
-Prometheus/OpenSearch are unreachable the APIs say so honestly;
-nothing fabricates data.
+(Phase 4), and evidence-backed root-cause analysis with optional
+local Ollama enhancement (Phase 5). Every request carries a
+correlation ID. When Prometheus/OpenSearch/Ollama are unreachable the
+APIs say so honestly; nothing fabricates data or AI output.
 """
 
 from contextlib import asynccontextmanager
@@ -40,8 +41,9 @@ from .logs import (
     summarise_timeline,
 )
 from .metrics import PrometheusMetricsMiddleware, metrics_response
-from .models import Incident, ServiceDependency, User
+from .models import Incident, RcaReport, ServiceDependency, User
 from .monitoring import PrometheusClient, build_summary
+from .rca import OllamaClient, build_rca, enhance_with_ollama, report_to_json
 from .schemas import (
     CorrelationTimelineOut,
     DemoScenarioOut,
@@ -68,6 +70,10 @@ from .schemas import (
     ModuleStatus,
     MonitoringSummaryOut,
     OverviewOut,
+    RcaFromCorrelationIn,
+    RcaLlmStatus,
+    RcaReportOut,
+    RcaRequestIn,
     RegisterRequest,
     ServiceGraphOut,
     TokenOut,
@@ -79,11 +85,11 @@ from .security import create_access_token, decode_access_token, hash_password, v
 MODULES: list[ModuleStatus] = [
     ModuleStatus(name="Infrastructure monitoring", function="CPU, RAM, disk and network", phase=2, status="in_progress"),
     ModuleStatus(name="Docker monitoring", function="Container health and resource usage", phase=2, status="in_progress"),
-    ModuleStatus(name="Kubernetes monitoring", function="Pod, deployment and node health", phase=5, status="planned"),
-    ModuleStatus(name="Database monitoring", function="Connections, queries and availability", phase=2, status="planned"),
+    ModuleStatus(name="Kubernetes monitoring", function="Pod, deployment and node health", phase=5, status="in_progress"),
+    ModuleStatus(name="Database monitoring", function="Connections, queries and availability", phase=2, status="in_progress"),
     ModuleStatus(name="Log intelligence", function="Centralised logs and correlation IDs", phase=3, status="in_progress"),
     ModuleStatus(name="Incident management", function="Alerts, ownership and resolution", phase=4, status="in_progress"),
-    ModuleStatus(name="AI-powered RCA", function="Evidence-based root-cause suggestions", phase=5, status="planned"),
+    ModuleStatus(name="AI-powered RCA", function="Evidence-based root-cause suggestions", phase=5, status="in_progress"),
     ModuleStatus(name="Notification engine", function="Email and other alert channels", phase=4, status="in_progress"),
 ]
 
@@ -96,7 +102,7 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="OpsPilot API", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="OpsPilot API", version="0.5.0", lifespan=lifespan)
 app.add_middleware(PrometheusMetricsMiddleware)
 app.add_middleware(CorrelationMiddleware)
 app.add_middleware(
@@ -217,7 +223,7 @@ def overview(
         services=services,
         incidents=open_incidents,
         alerts=len(summary.alerts),
-        phase="Phase 4 – Incident management",
+        phase="Phase 5 – AI RCA and DevOps",
         modules=MODULES,
     )
 
@@ -743,3 +749,228 @@ def delete_dependency(
         )
     db.delete(dependency)
     db.commit()
+
+
+# --- Phase 5 AI RCA ---------------------------------------------------------
+# Evidence assembly + deterministic heuristic ranking always run; Ollama
+# is an optional, clearly-labelled narrative enhancement. Reports are
+# persisted so the exact evidence shown at generation time can be re-read.
+
+
+def get_ollama_client() -> OllamaClient:
+    return OllamaClient(
+        base_url=settings.ollama_url,
+        model=settings.ollama_model,
+        timeout=settings.ollama_timeout_seconds,
+    )
+
+
+def _run_rca(
+    db: Session,
+    *,
+    incident: Incident | None,
+    title: str,
+    service: str,
+    correlation_id: str | None,
+    use_llm: bool | None,
+    created_by: str,
+    client: OpenSearchClient,
+    ollama: OllamaClient,
+) -> RcaReportOut:
+    entries = []
+    logs_available = False
+    logs_reason: str | None = None
+    if correlation_id:
+        body = build_search_body(
+            correlation_id=correlation_id, limit=200, ascending=True
+        )
+        try:
+            entries = client.search(body)
+            logs_available = True
+        except OpenSearchError as exc:
+            logs_reason = str(exc)
+
+    nodes, edges = service_graph(db)
+    del nodes  # graph nodes are derivable; RCA needs the edges
+    incident_events = (
+        [(event.event_type, event.message) for event in incident.events]
+        if incident is not None
+        else []
+    )
+    report = build_rca(
+        incident_id=incident.id if incident is not None else None,
+        incident_title=title,
+        incident_service=service,
+        correlation_id=correlation_id,
+        entries=entries,
+        logs_available=logs_available,
+        logs_reason=logs_reason,
+        incident_events=incident_events,
+        dependency_edges=[(e.service, e.depends_on, e.kind) for e in edges],
+        monitoring=monitoring_summary(),
+    )
+
+    want_llm = settings.ollama_enabled if use_llm is None else use_llm
+    if want_llm:
+        report = enhance_with_ollama(
+            report, incident_title=title, client=ollama
+        )
+    else:
+        report.llm = RcaLlmStatus(
+            enabled=settings.ollama_enabled,
+            used=False,
+            model=settings.ollama_model if settings.ollama_enabled else None,
+            status="disabled" if not settings.ollama_enabled else "not_requested",
+        )
+
+    stored = RcaReport(
+        incident_id=incident.id if incident is not None else None,
+        correlation_id=correlation_id,
+        method=report.method,
+        most_likely_cause=report.most_likely_cause,
+        report_json=report_to_json(report),
+        created_by=created_by,
+    )
+    db.add(stored)
+    db.commit()
+    db.refresh(stored)
+    report.id = stored.id
+    if incident is not None:
+        add_event(
+            db,
+            incident,
+            "note",
+            f"RCA generated ({report.method}): {report.most_likely_cause}",
+            created_by,
+        )
+        db.commit()
+    return report
+
+
+@app.post(
+    "/api/incidents/{incident_id}/rca",
+    response_model=RcaReportOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def generate_incident_rca(
+    incident_id: int,
+    payload: RcaRequestIn | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+    ollama: OllamaClient = Depends(get_ollama_client),
+) -> RcaReportOut:
+    """Evidence-backed RCA for an incident (heuristic + optional Ollama)."""
+    incident = _incident_or_404(db, incident_id)
+    return _run_rca(
+        db,
+        incident=incident,
+        title=incident.title,
+        service=incident.service,
+        correlation_id=incident.correlation_id,
+        use_llm=payload.use_llm if payload else None,
+        created_by=current_user.email,
+        client=client,
+        ollama=ollama,
+    )
+
+
+@app.get(
+    "/api/incidents/{incident_id}/rca",
+    response_model=list[RcaReportOut],
+)
+def list_incident_rca(
+    incident_id: int,
+    _current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[RcaReportOut]:
+    """Previously generated RCA reports for an incident, newest first."""
+    _incident_or_404(db, incident_id)
+    rows = db.scalars(
+        select(RcaReport)
+        .where(RcaReport.incident_id == incident_id)
+        .order_by(RcaReport.created_at.desc(), RcaReport.id.desc())
+        .limit(20)
+    ).all()
+    reports = []
+    for row in rows:
+        report = RcaReportOut.model_validate_json(row.report_json)
+        report.id = row.id
+        reports.append(report)
+    return reports
+
+
+@app.post(
+    "/api/rca/from-correlation",
+    response_model=RcaReportOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def rca_from_correlation(
+    payload: RcaFromCorrelationIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    client: OpenSearchClient = Depends(get_opensearch_client),
+    ollama: OllamaClient = Depends(get_ollama_client),
+) -> RcaReportOut:
+    """RCA directly from a correlation ID, without an incident.
+
+    Honest failures: 503 when OpenSearch is unreachable, 404 when the
+    correlation ID has no log entries — no evidence, no invented RCA.
+    """
+    body = build_search_body(
+        correlation_id=payload.correlation_id, limit=200, ascending=True
+    )
+    try:
+        entries = client.search(body)
+    except OpenSearchError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+    if not entries:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"No log entries found for correlation ID "
+                f"{payload.correlation_id}"
+            ),
+        )
+    # Reuse _run_rca's assembly by pre-seeding through a second search is
+    # wasteful; instead build directly with the entries already fetched.
+    _nodes, edges = service_graph(db)
+    service = payload.service or entries[0].service
+    title = payload.title or f"RCA for request {payload.correlation_id[:8]}…"
+    report = build_rca(
+        incident_id=None,
+        incident_title=title,
+        incident_service=service,
+        correlation_id=payload.correlation_id,
+        entries=entries,
+        logs_available=True,
+        logs_reason=None,
+        incident_events=[],
+        dependency_edges=[(e.service, e.depends_on, e.kind) for e in edges],
+        monitoring=monitoring_summary(),
+    )
+    want_llm = settings.ollama_enabled if payload.use_llm is None else payload.use_llm
+    if want_llm:
+        report = enhance_with_ollama(report, incident_title=title, client=ollama)
+    else:
+        report.llm = RcaLlmStatus(
+            enabled=settings.ollama_enabled,
+            used=False,
+            model=settings.ollama_model if settings.ollama_enabled else None,
+            status="disabled" if not settings.ollama_enabled else "not_requested",
+        )
+    stored = RcaReport(
+        incident_id=None,
+        correlation_id=payload.correlation_id,
+        method=report.method,
+        most_likely_cause=report.most_likely_cause,
+        report_json=report_to_json(report),
+        created_by=current_user.email,
+    )
+    db.add(stored)
+    db.commit()
+    db.refresh(stored)
+    report.id = stored.id
+    return report

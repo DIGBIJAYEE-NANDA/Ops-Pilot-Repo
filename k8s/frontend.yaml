@@ -1,0 +1,70 @@
+# OpsPilot frontend (static React build served on port 8080).
+#
+# IMPORTANT: VITE_API_URL is baked into the JS bundle at image-build
+# time (see frontend/Dockerfile) and the browser calls it directly.
+# Build the image with the default http://localhost:8000 and keep a
+# `kubectl port-forward svc/backend 8000:8000` running, or rebuild
+# with a VITE_API_URL that matches how you expose the backend.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: opspilot
+  labels:
+    app: frontend
+    app.kubernetes.io/part-of: opspilot
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+        app.kubernetes.io/part-of: opspilot
+    spec:
+      containers:
+        - name: frontend
+          image: opspilot-frontend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+---
+# NodePort so the UI is reachable at http://<minikube-ip>:30080
+# (`minikube ip`), or via `minikube service frontend -n opspilot`.
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: opspilot
+  labels:
+    app: frontend
+    app.kubernetes.io/part-of: opspilot
+spec:
+  type: NodePort
+  selector:
+    app: frontend
+  ports:
+    - port: 8080
+      targetPort: 8080
+      nodePort: 30080

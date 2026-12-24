@@ -101,3 +101,30 @@ class ServiceDependency(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow
     )
+
+
+class RcaReport(Base):
+    """A persisted Phase 5 RCA report (heuristic, optionally + Ollama).
+
+    The full report is stored as JSON text so the exact evidence,
+    ranking, limitations and AI-labelling shown at generation time can
+    be re-read later — an RCA must not silently change after the fact.
+    """
+
+    __tablename__ = "rca_reports"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    incident_id: Mapped[int | None] = mapped_column(
+        ForeignKey("incidents.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    correlation_id: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, index=True
+    )
+    # heuristic | heuristic+ollama
+    method: Mapped[str] = mapped_column(String(32), default="heuristic")
+    most_likely_cause: Mapped[str] = mapped_column(Text, default="")
+    report_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_by: Mapped[str] = mapped_column(String(320), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow
+    )

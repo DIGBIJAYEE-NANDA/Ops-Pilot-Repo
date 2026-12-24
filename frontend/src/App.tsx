@@ -9,6 +9,7 @@ import {
   LogSearchResult,
   MonitoringSummary,
   Overview,
+  RcaReport,
   ServiceGraph,
   User,
   addIncidentNote,
@@ -19,7 +20,9 @@ import {
   fetchIncidents,
   fetchMe,
   fetchMonitoring,
+  fetchIncidentRca,
   fetchOverview,
+  generateIncidentRca,
   fetchServiceGraph,
   getToken,
   login,
@@ -251,6 +254,34 @@ function MonitoringPanel({ summary }: { summary: MonitoringSummary | null }) {
           <li className="muted">No scrape targets reported by Prometheus.</li>
         )}
       </ul>
+
+      <h3>Database (PostgreSQL)</h3>
+      {!summary.database?.available ? (
+        <p className="muted">
+          No database metrics yet — postgres-exporter is not scraped or has
+          no data. Numbers are shown only when the exporter reports them.
+        </p>
+      ) : (
+        <ul className="target-list">
+          <li>
+            <span
+              className={`dot ${summary.database.up ? "up" : "down"}`}
+              aria-hidden="true"
+            />
+            <strong>postgres</strong>
+            <span className="muted">
+              {summary.database.up ? "up" : "DOWN"} · connections{" "}
+              {summary.database.active_connections ?? "—"}/
+              {summary.database.max_connections ?? "—"} · cache hit{" "}
+              {summary.database.cache_hit_ratio_percent ?? "—"}% ·{" "}
+              {summary.database.transactions_per_second ?? "—"} txn/s · size{" "}
+              {summary.database.database_size_bytes != null
+                ? `${(summary.database.database_size_bytes / 1048576).toFixed(1)} MB`
+                : "—"}
+            </span>
+          </li>
+        </ul>
+      )}
 
       <h3>Containers</h3>
       {summary.containers.length === 0 ? (
@@ -633,6 +664,150 @@ function DependencyGraph({ graph }: { graph: ServiceGraph | null }) {
   );
 }
 
+function RcaPanel({ incidentId }: { incidentId: number }) {
+  const [report, setReport] = useState<RcaReport | null>(null);
+  const [useLlm, setUseLlm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const token = getToken();
+    if (!token) return;
+    fetchIncidentRca(token, incidentId)
+      .then((reports) => {
+        if (!cancelled && reports.length > 0) setReport(reports[0]);
+      })
+      .catch(() => {
+        // No prior RCA is a normal state, not an error to surface.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [incidentId]);
+
+  async function run() {
+    const token = getToken();
+    if (!token) return;
+    setBusy(true);
+    setError(null);
+    try {
+      setReport(await generateIncidentRca(token, incidentId, useLlm));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "RCA generation failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="rca-panel" aria-label="Root-cause analysis">
+      <h4>Root-cause analysis</h4>
+      <p className="muted small">
+        Evidence-backed ranking from the correlation timeline, dependency
+        graph and monitoring data. The heuristic always runs; Ollama (local
+        AI) only adds a clearly labelled narrative when enabled.
+      </p>
+      <div className="log-controls">
+        <button
+          type="button"
+          className="primary log-demo"
+          disabled={busy}
+          onClick={() => void run()}
+        >
+          {busy ? "Analysing…" : report ? "Re-run RCA" : "Run RCA"}
+        </button>
+        <label className="muted small">
+          <input
+            type="checkbox"
+            checked={useLlm}
+            onChange={(e) => setUseLlm(e.target.checked)}
+          />{" "}
+          Include Ollama AI narrative (if running)
+        </label>
+      </div>
+      {error && (
+        <div className="error banner" role="alert">
+          {error}
+        </div>
+      )}
+      {report && (
+        <div className="rca-report">
+          <p>
+            <strong>Most likely cause:</strong> {report.most_likely_cause}
+          </p>
+          <p className="muted small">
+            Method: {report.method} · {report.log_entries_considered} log
+            entries considered · monitoring{" "}
+            {report.monitoring_available ? "available" : "unavailable"} ·
+            generated {new Date(report.generated_at).toLocaleString()}
+          </p>
+          {report.candidates.length > 0 && (
+            <ol className="rca-candidates">
+              {report.candidates.map((candidate) => (
+                <li key={candidate.service}>
+                  <strong>{candidate.service}</strong> — score{" "}
+                  {candidate.score.toFixed(0)}/100 ({candidate.confidence}{" "}
+                  confidence)
+                  <ul>
+                    {candidate.reasons.map((reason) => (
+                      <li key={reason} className="muted small">
+                        {reason}
+                      </li>
+                    ))}
+                    {candidate.suggested_checks.map((check) => (
+                      <li key={check} className="muted small">
+                        Check: {check}
+                      </li>
+                    ))}
+                  </ul>
+                </li>
+              ))}
+            </ol>
+          )}
+          <details>
+            <summary>Evidence ({report.evidence.length})</summary>
+            <ul className="rca-evidence">
+              {report.evidence.map((item, index) => (
+                <li key={`${item.kind}-${index}`} className="muted small">
+                  <strong>[{item.kind}]</strong> {item.title} — {item.detail}
+                </li>
+              ))}
+            </ul>
+          </details>
+          {report.llm.used && report.llm.narrative ? (
+            <div className="rca-ai">
+              <h5>
+                AI narrative (Ollama{report.llm.model ? ` · ${report.llm.model}` : ""})
+                — generated text, verify against the evidence above
+              </h5>
+              <pre className="rca-narrative">{report.llm.narrative}</pre>
+            </div>
+          ) : (
+            <p className="muted small">
+              AI narrative: not used ({report.llm.status}
+              {report.llm.error ? ` — ${report.llm.error}` : ""}). The
+              ranking above is the deterministic heuristic result.
+            </p>
+          )}
+          {report.limitations.length > 0 && (
+            <details>
+              <summary>Limitations ({report.limitations.length})</summary>
+              <ul>
+                {report.limitations.map((item) => (
+                  <li key={item} className="muted small">
+                    {item}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function IncidentsPanel({ onChanged }: { onChanged: () => void }) {
   const [incidents, setIncidents] = useState<Incident[] | null>(null);
   const [stats, setStats] = useState<IncidentStats | null>(null);
@@ -955,6 +1130,8 @@ function IncidentsPanel({ onChanged }: { onChanged: () => void }) {
               Assign
             </button>
           </div>
+
+          <RcaPanel key={detail.id} incidentId={detail.id} />
 
           <h4>Timeline</h4>
           <ol className="log-list timeline">

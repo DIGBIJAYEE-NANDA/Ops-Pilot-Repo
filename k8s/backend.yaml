@@ -1,0 +1,70 @@
+# OpsPilot backend (FastAPI, /health, /metrics, /docs on port 8000).
+# The image is built locally and loaded into Minikube — there is no
+# registry — hence IfNotPresent. See README.md for build/load commands.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: opspilot
+  labels:
+    app: backend
+    app.kubernetes.io/part-of: opspilot
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: backend
+  template:
+    metadata:
+      labels:
+        app: backend
+        app.kubernetes.io/part-of: opspilot
+    spec:
+      containers:
+        - name: backend
+          image: opspilot-backend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          # All non-secret settings from the ConfigMap, all secrets
+          # (DATABASE_URL, JWT_SECRET, ...) from the Secret.
+          envFrom:
+            - configMapRef:
+                name: opspilot-config
+            - secretRef:
+                name: opspilot-secrets
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: opspilot
+  labels:
+    app: backend
+    app.kubernetes.io/part-of: opspilot
+spec:
+  type: ClusterIP
+  selector:
+    app: backend
+  ports:
+    - port: 8000
+      targetPort: 8000

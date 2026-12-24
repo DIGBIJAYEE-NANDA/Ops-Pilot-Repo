@@ -425,7 +425,7 @@ def test_demo_incident_with_fake_opensearch(client, fake_opensearch):
 def test_overview_counts_open_incidents(client):
     headers = _auth(_token(client))
     before = client.get("/api/overview", headers=headers).json()
-    assert before["phase"] == "Phase 4 – Incident management"
+    assert before["phase"] == "Phase 5 – AI RCA and DevOps"
     _create(client, headers, title="overview count incident")
     after = client.get("/api/overview", headers=headers).json()
     assert after["incidents"] == before["incidents"] + 1

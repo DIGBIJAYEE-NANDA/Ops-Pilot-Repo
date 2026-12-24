@@ -274,3 +274,11 @@ button, input { font: inherit; }
   font-family: inherit;
 }
 .dep-list { margin: 0.5rem 0 1.5rem; padding-left: 1.2rem; display: grid; gap: 0.3rem; }
+
+/* Phase 5 RCA panel */
+.rca-panel { margin-top: 1rem; border-top: 1px solid var(--border, #2a2f3a); padding-top: 0.75rem; }
+.rca-candidates { margin: 0.5rem 0; padding-left: 1.25rem; }
+.rca-candidates > li { margin-bottom: 0.5rem; }
+.rca-evidence { padding-left: 1.1rem; }
+.rca-ai { margin-top: 0.75rem; }
+.rca-narrative { white-space: pre-wrap; word-break: break-word; font-family: inherit; font-size: 0.9rem; }

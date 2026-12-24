@@ -41,3 +41,19 @@ groups:
           severity: warning
         annotations:
           summary: "Host disk usage above 90% (currently {{ $value | printf \"%.1f\" }}%)"
+
+      - alert: DatabaseDown
+        expr: pg_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL is down (pg_up=0 via postgres-exporter)"
+
+      - alert: DatabaseHighConnections
+        expr: sum(pg_stat_database_numbackends) > 0.8 * pg_settings_max_connections
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL connections above 80% of max_connections"

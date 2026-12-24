@@ -1,0 +1,97 @@
+# Non-secret configuration only. Anything sensitive (passwords, JWT
+# secret, connection strings containing passwords) lives in the
+# opspilot-secrets Secret — see secret.example.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opspilot-config
+  namespace: opspilot
+  labels:
+    app.kubernetes.io/part-of: opspilot
+data:
+  # Postgres identity (password is in the Secret).
+  POSTGRES_DB: "opspilot"
+  POSTGRES_USER: "opspilot"
+  # Backend settings. Service DNS names replace the Docker Compose
+  # service names; ports match docker-compose.yml.
+  CORS_ORIGINS: "http://localhost:8080,http://localhost:5173,http://localhost:30080"
+  PROMETHEUS_URL: "http://prometheus:9090"
+  OPENSEARCH_URL: "http://opensearch:9200"
+  LOG_SHIPPING_ENABLED: "true"
+  # Empty = timeline-only notifications (Phase 4 behaviour).
+  NOTIFICATION_WEBHOOK_URL: ""
+  # Phase 5 LLM root-cause analysis. Ollama is OPTIONAL and not part of
+  # the default apply (see optional/), so both switches default off.
+  # After applying optional/ and pulling a model, flip these to "true"
+  # and restart the backend deployment.
+  OLLAMA_URL: "http://ollama:11434"
+  OLLAMA_MODEL: "llama3.2:3b"
+  OLLAMA_ENABLED: "false"
+---
+# Prometheus scrape config, adapted from monitoring/prometheus/.
+# Differences from Compose: no node-exporter / cAdvisor targets (those
+# need host access and are not part of this Minikube layout), and a
+# postgres-exporter target is added. Host CPU/memory/disk alert rules
+# from monitoring/prometheus/alerts.yml are omitted for the same
+# reason — they would never have data here.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: opspilot
+  labels:
+    app.kubernetes.io/part-of: opspilot
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+
+    rule_files:
+      - alerts.yml
+
+    scrape_configs:
+      - job_name: prometheus
+        static_configs:
+          - targets: ["localhost:9090"]
+
+      - job_name: opspilot-backend
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["backend:8000"]
+
+      - job_name: postgres-exporter
+        static_configs:
+          - targets: ["postgres-exporter:9187"]
+  alerts.yml: |
+    groups:
+      - name: opspilot-thresholds
+        rules:
+          - alert: TargetDown
+            expr: up == 0
+            for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Scrape target {{ $labels.job }} ({{ $labels.instance }}) is down"
+---
+# Grafana datasource provisioning, same content as
+# monitoring/grafana/provisioning/datasources/prometheus.yml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-datasources
+  namespace: opspilot
+  labels:
+    app.kubernetes.io/part-of: opspilot
+data:
+  prometheus.yml: |
+    apiVersion: 1
+
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        access: proxy
+        url: http://prometheus:9090
+        isDefault: true
+        editable: false

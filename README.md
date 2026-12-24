@@ -11,12 +11,17 @@ relevant infrastructure metrics, map downstream dependencies, build an
 incident timeline, and suggest the most likely root cause with supporting
 evidence.
 
-## Status: Phase 4 – Incident management (this slice)
+## Status: Phase 5 – AI RCA and DevOps (this slice)
 
-Phases 1 (Foundation), 2 (Monitoring) and 3 (Log intelligence) are
-complete and verified end to end in GitHub Actions CI: backend tests,
-frontend build, and a Docker Compose smoke test against PostgreSQL +
-the monitoring/log stack.
+Phases 1–4 are complete and verified end to end in GitHub Actions CI:
+backend tests, frontend build, and a Docker Compose smoke test against
+PostgreSQL + the monitoring/log stack. Phase 5 adds evidence-backed RCA
+with optional local Ollama, database monitoring via postgres-exporter,
+a production-ish Compose override, Kubernetes (Minikube) manifests,
+minimal Terraform, and extended CI. Honest verification status for each
+piece is called out below — manifests are YAML-validated, not yet run on
+a real cluster; Ollama is tested against a fake transport, not a real
+model, in CI.
 
 What works now:
 
@@ -89,14 +94,56 @@ What works now:
   list with severity/status badges, a create form, click-through detail
   with timeline, acknowledge/resolve/reopen, notes and owner assignment
 
-Not yet built: AI RCA and Kubernetes/CI-CD (Phase 5). Database
-monitoring (a PostgreSQL exporter) is also still to come, so that module
-remains "planned". Email/SMTP notifications and Alertmanager routing are
-future work — the webhook hook above is the current, honest extent of
-the notification engine. The Phase 5 RCA will build on the Phase 3
-correlation timeline and Phase 4 incidents: failed request → correlation
-ID → cross-service logs → metrics → dependency graph → evidence-backed
-root cause.
+- **Evidence-backed RCA (Phase 5, the differentiator)**: for an incident
+  (or directly from a correlation ID) OpsPilot assembles evidence from
+  the Phase 3 log timeline, the Phase 4 incident timeline + dependency
+  graph, and the Phase 2 monitoring summary (host + database), then
+  ranks candidate root causes with a deterministic, explainable
+  heuristic: first error, error counts, failure-mode signals (timeout /
+  pool / deadlock / OOM / disk / 504…), downstream depth in the
+  dependency graph, dependencies named in error messages, and a penalty
+  for services merely *reporting* an upstream failure (symptom ≠ cause).
+  Every candidate carries its reasons and suggested checks; missing
+  evidence sources are listed as limitations, never papered over.
+  Reports are persisted (`rca_reports`) and generation is recorded on
+  the incident timeline. For the payment 504 demo, order-service /
+  postgres rank above api-gateway, which only reported the 504
+- **Ollama enhancement (optional, off by default)**: with
+  `OLLAMA_ENABLED=true` and Ollama running (Compose profile `ai`, see
+  below), the assembled evidence — and only that evidence — is sent to a
+  local model (`OLLAMA_MODEL`, default `llama3.2:3b`) and its narrative
+  is attached, clearly labelled AI-generated. If Ollama is disabled,
+  unreachable, slow or returns empty text, the report says so
+  (`llm.status`) and the heuristic ranking stands alone. AI output is
+  never fabricated and never silently replaces the ranking
+- **Database monitoring (Phase 2 leftover, closed)**: postgres-exporter
+  in Compose, scraped by Prometheus; `/api/monitoring/summary` now
+  includes a `database` block (up, active/max connections, size,
+  transactions/s, cache-hit ratio) plus `DatabaseDown` /
+  `DatabaseHighConnections` alerts, mirrored as Prometheus rules. The
+  dashboard shows it under Monitoring → Database
+- **Deployment**: `docker-compose.prod.yml` override (internal ports
+  unpublished, log rotation, resource limits — still not hardened prod;
+  see its header), Kubernetes manifests for Minikube in `k8s/`
+  (Kustomize; Ollama in `k8s/optional/`), and minimal Terraform in
+  `terraform/` (namespace + config only). **Verification honesty:**
+  manifests/Terraform are YAML/HCL-checked locally and in CI, but have
+  not been applied to a real cluster from CI — see `k8s/README.md` and
+  `terraform/README.md` for the manual runbook and caveats
+- **CI/CD**: GitHub Actions runs backend tests, frontend build,
+  manifest/Compose validation, and a Compose smoke test that now also
+  waits for real OpenSearch, seeds the demo incident, runs heuristic
+  RCA against it, and asserts database metrics arrive via the exporter.
+  (Workflow file updates must be pasted manually — see
+  `docs/ci-workflow-phase5.yml` — because the GitHub app used for
+  pushes cannot modify workflow files.)
+
+Still future work, honestly: email/SMTP notifications and Alertmanager
+routing (webhook is the current extent), Alembic migrations,
+OpenSearch security/TLS, Kubernetes monitoring *of* pods/nodes as a
+product feature (manifests deploy OpsPilot *to* Kubernetes; scraping
+kube-state-metrics is not wired yet), and a real-cluster/Ollama
+end-to-end test.
 
 ## Architecture
 
@@ -171,6 +218,7 @@ docker compose up --build
   the warning above; indices are `opspilot-logs-YYYY.MM.DD`)
 - node-exporter: <http://localhost:9100/metrics>
 - cAdvisor: <http://localhost:8081>
+- postgres-exporter: <http://localhost:9187/metrics>
 - PostgreSQL: `localhost:5432` (data persists in the `postgres_data` volume;
   Prometheus/Grafana/OpenSearch data persist in their named volumes)
 
@@ -179,6 +227,41 @@ yet" for the first minute after startup while Prometheus collects samples.
 
 Stop with `Ctrl+C`, then `docker compose down` (add `-v` to also delete the
 volumes).
+
+### Optional: local AI (Ollama) for RCA narratives
+
+Ollama is **not** started by default (image + model are multi-GB; CPU
+inference is slow). To enable the labelled AI narrative in RCA reports:
+
+```bash
+docker compose --profile ai up -d ollama
+docker compose exec ollama ollama pull llama3.2:3b   # ~2 GB download
+# in .env: OLLAMA_ENABLED=true
+docker compose up -d backend   # restart backend with the new env
+```
+
+Then open an incident in the dashboard → Root-cause analysis → tick
+"Include Ollama AI narrative" → Run RCA. Without Ollama, RCA is
+heuristic-only and the report says exactly that.
+
+### Production-ish Compose override
+
+```bash
+cp .env.example .env   # set REAL JWT_SECRET / passwords first
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+```
+
+Internal services stop publishing host ports, logs rotate, and heavy
+services get memory limits. Read the header of
+`docker-compose.prod.yml` for what it deliberately does **not** solve
+(OpenSearch security, secret management, backups, TLS).
+
+### Kubernetes (Minikube) and Terraform
+
+See `k8s/README.md` (build/load images, create the Secret from
+`k8s/secret.example.yaml`, `kubectl apply -k k8s/`, optional Ollama)
+and `terraform/README.md` (namespace + config only; full stack via
+Kustomize). Neither has been applied to a real cluster in CI yet.
 
 ## Run without Docker
 
@@ -232,12 +315,16 @@ ingest validation, timeline aggregation, log search/correlation
 degradation, the demo scenario against a fake OpenSearch transport,
 incident lifecycle/timeline events, resolve/reopen rules, stats + MTTR
 with controlled timestamps, dependency CRUD + graph, incidents from
-correlation/alert, the demo incident with and without OpenSearch, and
-notification-webhook failure recording.
+correlation/alert, the demo incident with and without OpenSearch,
+notification-webhook failure recording, RCA heuristic ranking on the
+payment 504 timeline (order-service/postgres above the gateway),
+Ollama success/empty/unreachable handling via fake transport, RCA
+persistence + timeline recording, and database-metrics parsing/alerts.
 GitHub Actions CI additionally runs the full Docker Compose stack
-(including Prometheus, node-exporter, cAdvisor, Grafana and OpenSearch)
-as a smoke test. Note the CI smoke test does not wait for OpenSearch
-health, by design.
+(including Prometheus, node-exporter, cAdvisor, Grafana, OpenSearch and
+postgres-exporter) as a smoke test, waits for real OpenSearch, seeds
+the demo incident, runs heuristic RCA against it, and asserts database
+metrics arrive. CI does not run Ollama or a Kubernetes cluster.
 
 Frontend production build check:
 
@@ -247,7 +334,7 @@ npm install
 npm run build
 ```
 
-## API (Phase 4)
+## API (Phase 5)
 
 | Method | Path                      | Auth | Description                              |
 | ------ | ------------------------- | ---- | ---------------------------------------- |
@@ -274,12 +361,16 @@ npm run build
 | POST   | `/api/services/dependencies` | Yes | Add a dependency edge                 |
 | GET    | `/api/services/graph`     | Yes  | Service graph nodes + edges              |
 | DELETE | `/api/services/dependencies/{id}` | Yes | Remove a dependency edge         |
+| POST   | `/api/incidents/{id}/rca` | Yes | Generate evidence-backed RCA (`use_llm` optional) |
+| GET    | `/api/incidents/{id}/rca` | Yes | List persisted RCA reports for an incident |
+| POST   | `/api/rca/from-correlation` | Yes | RCA directly from a correlation ID (503/404 honest) |
 
 Passwords are hashed with PBKDF2-HMAC-SHA256 (stdlib, per-user salt);
 plaintext passwords are never stored. Configuration comes from environment
 variables: `DATABASE_URL`, `JWT_SECRET`, `JWT_EXPIRE_MINUTES`,
 `CORS_ORIGINS`, `PROMETHEUS_URL`, `OPENSEARCH_URL`,
 `LOG_SHIPPING_ENABLED`, `NOTIFICATION_WEBHOOK_URL`,
+`OLLAMA_ENABLED`, `OLLAMA_URL`, `OLLAMA_MODEL`, `OLLAMA_TIMEOUT_SECONDS`,
 `GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`
 (see `.env.example`). The committed defaults are local-development
 placeholders only. Every response carries an `X-Correlation-ID` header;
@@ -297,6 +388,10 @@ and existing databases.
 ```text
 opspilot-app/
 ├── docker-compose.yml        # db + backend + frontend + monitoring + OpenSearch
+├── docker-compose.prod.yml   # prod-ish override: ports closed, log rotation, limits
+├── k8s/                      # Minikube manifests (Kustomize) + optional Ollama
+├── terraform/                # minimal: namespace + config (see its README)
+├── docs/ci-workflow-phase5.yml  # paste into .github/workflows/ci.yml manually
 ├── .env.example              # placeholder local-dev config
 ├── monitoring/
 │   ├── prometheus/
@@ -307,6 +402,7 @@ opspilot-app/
 │   ├── app/
 │   │   ├── main.py           # FastAPI app and routes
 │   │   ├── incidents.py      # incident lifecycle, timeline, graph, notifications
+│   │   ├── rca.py            # evidence assembly, heuristic ranking, Ollama client
 │   │   ├── logs.py           # correlation IDs, structured logs, OpenSearch client
 │   │   ├── config.py         # env-based settings
 │   │   ├── database.py       # SQLAlchemy engine/session
@@ -332,5 +428,5 @@ opspilot-app/
 1. **Foundation** — React dashboard, FastAPI backend, PostgreSQL, auth ✅
 2. **Monitoring** — Prometheus, Linux + Docker monitoring, threshold alerts ✅
 3. **Log intelligence** — OpenSearch, centralised ingestion, correlation-ID search ✅
-4. **Incident management** — incidents, timelines, dependency mapping, resolution tracking ← *this slice*
-5. **AI and DevOps** — Ollama, evidence-backed RCA, Docker Compose + Kubernetes deployment, CI/CD
+4. **Incident management** — incidents, timelines, dependency mapping, resolution tracking ✅
+5. **AI and DevOps** — Ollama, evidence-backed RCA, Docker Compose + Kubernetes deployment, CI/CD ← *this slice* (manifests/Ollama not yet cluster/model-verified in CI; see Status)

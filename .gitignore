@@ -18,3 +18,10 @@ dist/
 .vscode/
 .idea/
 .DS_Store
+
+# Kubernetes secrets / Terraform state — never commit real values
+k8s/secret.yaml
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/terraform.tfvars
+terraform/.terraform/

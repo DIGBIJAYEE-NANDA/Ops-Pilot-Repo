@@ -1,4 +1,4 @@
-# OpsPilot — local development stack (Phase 3: Log intelligence)
+# OpsPilot — local development stack (Phase 5: AI RCA + DevOps)
 #
 # Ports:
 #   frontend      http://localhost:8080
@@ -10,6 +10,9 @@
 #   node-exporter http://localhost:9100/metrics
 #   cadvisor      http://localhost:8081  (container metrics UI)
 #   opensearch    http://localhost:9200  (centralised logs; DEV-ONLY, see below)
+#   postgres-exp. http://localhost:9187/metrics (database monitoring)
+#   ollama        http://localhost:11434 (OPTIONAL, profile "ai" only:
+#                                         docker compose --profile ai up)
 #
 # The defaults below are LOCAL-DEV ONLY. Override them in a .env file
 # (see .env.example) before running this anywhere shared.
@@ -25,6 +28,7 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-opspilot} -d ${POSTGRES_DB:-opspilot}"]
       interval: 5s
@@ -43,8 +47,22 @@ services:
       # Phase 4 notifications: optional webhook for incident created /
       # resolved events. Empty (default) = timeline-only notifications.
       NOTIFICATION_WEBHOOK_URL: ${NOTIFICATION_WEBHOOK_URL:-}
+      # Phase 5 RCA: Ollama is optional and off by default. The heuristic
+      # RCA always works; set OLLAMA_ENABLED=true and start the `ai`
+      # profile to add the labelled AI narrative.
+      OLLAMA_ENABLED: ${OLLAMA_ENABLED:-false}
+      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-60}
     ports:
       - "8000:8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     depends_on:
       db:
         condition: service_healthy
@@ -66,6 +84,13 @@ services:
         VITE_API_URL: ${VITE_API_URL:-http://localhost:8000}
     ports:
       - "8080:8080"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:8080/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     depends_on:
       - backend
 
@@ -79,6 +104,7 @@ services:
       - --storage.tsdb.retention.time=7d
     ports:
       - "9090:9090"
+    restart: unless-stopped
     volumes:
       - ./monitoring/prometheus:/etc/prometheus:ro
       - prometheus_data:/prometheus
@@ -127,6 +153,7 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
     ports:
       - "3000:3000"
+    restart: unless-stopped
     volumes:
       - grafana_data:/var/lib/grafana
       - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
@@ -155,6 +182,7 @@ services:
         hard: 65536
     ports:
       - "9200:9200"
+    restart: unless-stopped
     volumes:
       - opensearch_data:/usr/share/opensearch/data
     healthcheck:
@@ -164,7 +192,39 @@ services:
       retries: 12
       start_period: 30s
 
+  # --- Phase 5 database monitoring ---------------------------------------
+  # Closes the Phase 2 leftover: Prometheus scrapes pg_* metrics from
+  # here; /api/monitoring/summary surfaces connections/size/cache-hit and
+  # DatabaseDown / DatabaseHighConnections alerts.
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    environment:
+      DATA_SOURCE_NAME: postgresql://${POSTGRES_USER:-opspilot}:${POSTGRES_PASSWORD:-opspilot_dev_password}@db:5432/${POSTGRES_DB:-opspilot}?sslmode=disable
+    ports:
+      - "9187:9187"
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # --- Phase 5 optional local AI ------------------------------------------
+  # NOT started by default (profile "ai"): the image + a model are
+  # multi-GB and CPU inference is slow. Start explicitly:
+  #   docker compose --profile ai up -d ollama
+  #   docker compose exec ollama ollama pull llama3.2:3b
+  # then set OLLAMA_ENABLED=true in .env and restart the backend.
+  # Without it, RCA is heuristic-only and says so — never fake AI.
+  ollama:
+    image: ollama/ollama:0.5.7
+    profiles: ["ai"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+
 volumes:
+  ollama_data:
   postgres_data:
   prometheus_data:
   grafana_data:

@@ -1,0 +1,98 @@
+# OpsPilot — production-ish Compose override (Phase 5)
+#
+# Requires Docker Compose v2.24+ (for the !override tag).
+# Usage:
+#   cp .env.example .env   # set REAL secrets first — see warnings below
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# What this override changes vs the dev stack:
+#   * Internal services (PostgreSQL, Prometheus, node-exporter, cAdvisor,
+#     OpenSearch, postgres-exporter, Ollama) are NOT published on host
+#     ports — they stay on the Compose network only. Only the frontend
+#     (8080), backend (8000) and Grafana (3000) remain reachable, and a
+#     real deployment should put those behind a TLS reverse proxy.
+#   * Log rotation on every service so container logs cannot fill disk.
+#   * Resource limits on the heavy services.
+#
+# Honest limits — this is still NOT a hardened production deployment:
+#   * OpenSearch still runs with its security plugin DISABLED (inherited
+#     from docker-compose.yml). Port 9200 is no longer published, but
+#     anyone on the Compose network has full log access. Enable
+#     OpenSearch security + TLS + auth before any shared deployment.
+#   * Secrets come from a .env file, not a secret manager.
+#   * Single host, no HA, no backups configured — back up the named
+#     volumes (postgres_data especially) yourself.
+#   * JWT_SECRET / POSTGRES_PASSWORD / GRAFANA_ADMIN_PASSWORD MUST be
+#     changed from the dev defaults in .env.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  db:
+    ports: !override []
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  backend:
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  frontend:
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  prometheus:
+    ports: !override []
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  node-exporter:
+    ports: !override []
+    logging: *default-logging
+
+  cadvisor:
+    ports: !override []
+    logging: *default-logging
+
+  grafana:
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  opensearch:
+    ports: !override []
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+
+  postgres-exporter:
+    ports: !override []
+    logging: *default-logging
+
+  ollama:
+    ports: !override []
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          memory: 6G

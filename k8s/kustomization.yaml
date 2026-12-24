@@ -1,0 +1,21 @@
+# OpsPilot — Kustomize base for a local Minikube cluster (Phase 5).
+#
+# Apply with:  kubectl apply -k k8s/
+#
+# Deliberately NOT included here:
+#   - secret.example.yaml  (placeholders only; copy it to secret.yaml,
+#     fill in real values, apply that file yourself — see README.md)
+#   - optional/            (Ollama; heavy, opt-in — see optional/)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - postgres.yaml
+  - backend.yaml
+  - frontend.yaml
+  - prometheus.yaml
+  - grafana.yaml
+  - opensearch.yaml
+  - postgres-exporter.yaml

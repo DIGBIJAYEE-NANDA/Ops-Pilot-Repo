@@ -82,6 +82,20 @@ class MonitoringThresholds(BaseModel):
     disk_percent: float
 
 
+class DatabaseMetrics(BaseModel):
+    """PostgreSQL metrics via postgres-exporter (Phase 5 closes the
+    Phase 2 database-monitoring leftover). available=False / None values
+    mean the exporter is not scraped or has no data yet — never faked."""
+
+    available: bool = False
+    up: bool | None = None
+    active_connections: float | None = None
+    max_connections: float | None = None
+    database_size_bytes: float | None = None
+    transactions_per_second: float | None = None
+    cache_hit_ratio_percent: float | None = None
+
+
 class MonitoringSummaryOut(BaseModel):
     available: bool
     reason: str | None = None
@@ -92,6 +106,7 @@ class MonitoringSummaryOut(BaseModel):
     containers: list[ContainerMetric]
     alerts: list[MonitoringAlert]
     thresholds: MonitoringThresholds
+    database: DatabaseMetrics = Field(default_factory=DatabaseMetrics)
 
 
 # --- Phase 3 log intelligence ---------------------------------------------
@@ -313,3 +328,69 @@ class IncidentDemoOut(BaseModel):
     logs_seeded: bool
     dependencies_seeded: list[str]
     message: str
+
+
+# --- Phase 5 AI RCA ---------------------------------------------------------
+
+
+class RcaRequestIn(BaseModel):
+    """use_llm=None means "follow OLLAMA_ENABLED"; True forces an attempt
+    (still degrades honestly), False forces heuristic-only."""
+
+    use_llm: bool | None = None
+
+
+class RcaFromCorrelationIn(BaseModel):
+    correlation_id: str = Field(min_length=1, max_length=128)
+    title: str | None = Field(default=None, max_length=300)
+    service: str = Field(default="", max_length=128)
+    use_llm: bool | None = None
+
+
+class RcaEvidenceItem(BaseModel):
+    kind: str  # log_timeline|first_error|service_errors|warning|
+    # dependency_graph|named_dependency|incident_event|monitoring|alert|database
+    title: str
+    detail: str
+    service: str | None = None
+    timestamp: datetime | None = None
+
+
+class RcaCandidate(BaseModel):
+    service: str
+    score: float  # 0-100 heuristic score, not a probability
+    confidence: str  # high | medium | low
+    reasons: list[str] = Field(default_factory=list)
+    suggested_checks: list[str] = Field(default_factory=list)
+
+
+class RcaLlmStatus(BaseModel):
+    """Honest labelling of the optional Ollama enhancement."""
+
+    enabled: bool
+    used: bool
+    model: str | None = None
+    # not_requested | disabled | ok | unavailable
+    status: str
+    # AI-generated text, present only when used=True. Never fabricated.
+    narrative: str | None = None
+    error: str | None = None
+
+
+class RcaReportOut(BaseModel):
+    id: int | None = None  # set when persisted
+    incident_id: int | None = None
+    correlation_id: str | None = None
+    generated_at: datetime
+    # heuristic | heuristic+ollama — the ranking is always heuristic;
+    # Ollama only adds a labelled narrative.
+    method: str
+    summary: str
+    most_likely_cause: str
+    candidates: list[RcaCandidate] = Field(default_factory=list)
+    evidence: list[RcaEvidenceItem] = Field(default_factory=list)
+    logs_available: bool = False
+    log_entries_considered: int = 0
+    monitoring_available: bool = False
+    llm: RcaLlmStatus
+    limitations: list[str] = Field(default_factory=list)

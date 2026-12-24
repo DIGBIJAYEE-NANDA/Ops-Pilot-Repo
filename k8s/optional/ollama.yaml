@@ -1,0 +1,95 @@
+# =====================================================================
+# OPTIONAL / HEAVY: Ollama for LLM-powered root-cause analysis.
+#
+# Not part of the default apply. The image is large and models are
+# multi-GB downloads; CPU inference is slow. Only apply this if your
+# Minikube VM has the RAM/disk to spare:
+#   kubectl apply -k k8s/optional/
+# Then pull a model into the pod (see ../README.md) and set
+# OLLAMA_ENABLED to "true" in the opspilot-config
+# ConfigMap, then restart the backend.
+# =====================================================================
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ollama-data
+  namespace: opspilot
+  labels:
+    app: ollama
+    app.kubernetes.io/part-of: opspilot
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      # Room for a couple of small (3B-class) models.
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama
+  namespace: opspilot
+  labels:
+    app: ollama
+    app.kubernetes.io/part-of: opspilot
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ollama
+  template:
+    metadata:
+      labels:
+        app: ollama
+        app.kubernetes.io/part-of: opspilot
+    spec:
+      containers:
+        - name: ollama
+          # Pin a specific tag once you have one that works for you.
+          image: ollama/ollama:0.5.7
+          ports:
+            - containerPort: 11434
+          readinessProbe:
+            httpGet:
+              path: /api/tags
+              port: 11434
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/tags
+              port: 11434
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "2Gi"
+            limits:
+              cpu: "2000m"
+              memory: "4Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /root/.ollama
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: ollama-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ollama
+  namespace: opspilot
+  labels:
+    app: ollama
+    app.kubernetes.io/part-of: opspilot
+spec:
+  type: ClusterIP
+  selector:
+    app: ollama
+  ports:
+    - port: 11434
+      targetPort: 11434

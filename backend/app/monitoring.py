@@ -15,6 +15,7 @@ import httpx
 
 from .schemas import (
     ContainerMetric,
+    DatabaseMetrics,
     HostMetrics,
     MonitoringAlert,
     MonitoringSummaryOut,
@@ -49,6 +50,22 @@ CONTAINER_MEMORY_QUERY = (
 )
 
 MAX_CONTAINERS = 8
+
+# Phase 5: database monitoring via prometheuscommunity/postgres-exporter
+# (closes the Phase 2 leftover). pg_up exists only when the exporter is
+# scraped; absent series degrade to available=False, never fake numbers.
+DB_UP_QUERY = "pg_up"
+DB_CONNECTIONS_QUERY = 'sum(pg_stat_database_numbackends{datname!=""})'
+DB_MAX_CONNECTIONS_QUERY = "pg_settings_max_connections"
+DB_SIZE_QUERY = 'sum(pg_database_size_bytes{datname!=""})'
+DB_TPS_QUERY = (
+    "sum(rate(pg_stat_database_xact_commit[2m]))"
+    " + sum(rate(pg_stat_database_xact_rollback[2m]))"
+)
+DB_CACHE_HIT_QUERY = (
+    "100 * sum(pg_stat_database_blks_hit)"
+    " / (sum(pg_stat_database_blks_hit) + sum(pg_stat_database_blks_read))"
+)
 
 
 class PrometheusError(Exception):
@@ -151,7 +168,9 @@ def parse_containers(
 
 
 def evaluate_alerts(
-    host: HostMetrics, targets: list[TargetStatus]
+    host: HostMetrics,
+    targets: list[TargetStatus],
+    database: DatabaseMetrics | None = None,
 ) -> list[MonitoringAlert]:
     """Threshold alerts evaluated by OpsPilot itself on the latest values."""
     alerts: list[MonitoringAlert] = []
@@ -190,7 +209,61 @@ def evaluate_alerts(
                     threshold=None,
                 )
             )
+    if database is not None and database.available:
+        if database.up is False:
+            alerts.append(
+                MonitoringAlert(
+                    name="DatabaseDown",
+                    severity="critical",
+                    message="PostgreSQL exporter reports the database is down (pg_up=0)",
+                    value=0.0,
+                    threshold=1.0,
+                )
+            )
+        if (
+            database.active_connections is not None
+            and database.max_connections
+            and database.active_connections > 0.8 * database.max_connections
+        ):
+            alerts.append(
+                MonitoringAlert(
+                    name="DatabaseHighConnections",
+                    severity="warning",
+                    message=(
+                        f"PostgreSQL connections {database.active_connections:.0f}/"
+                        f"{database.max_connections:.0f} (>80% of max)"
+                    ),
+                    value=round(database.active_connections, 2),
+                    threshold=round(0.8 * database.max_connections, 2),
+                )
+            )
     return alerts
+
+
+def build_database_metrics(client: PrometheusClient) -> DatabaseMetrics:
+    """PostgreSQL metrics; all-None/unavailable when exporter is absent."""
+    up_value = first_value(_safe_query(client, DB_UP_QUERY))
+    if up_value is None:
+        return DatabaseMetrics(available=False)
+    return DatabaseMetrics(
+        available=True,
+        up=up_value >= 1,
+        active_connections=_round_or_none(
+            first_value(_safe_query(client, DB_CONNECTIONS_QUERY))
+        ),
+        max_connections=_round_or_none(
+            first_value(_safe_query(client, DB_MAX_CONNECTIONS_QUERY))
+        ),
+        database_size_bytes=_round_or_none(
+            first_value(_safe_query(client, DB_SIZE_QUERY))
+        ),
+        transactions_per_second=_round_or_none(
+            first_value(_safe_query(client, DB_TPS_QUERY))
+        ),
+        cache_hit_ratio_percent=_round_or_none(
+            first_value(_safe_query(client, DB_CACHE_HIT_QUERY))
+        ),
+    )
 
 
 def _safe_query(client: PrometheusClient, promql: str) -> list[dict]:
@@ -234,6 +307,7 @@ def build_summary(client: PrometheusClient) -> MonitoringSummaryOut:
         _safe_query(client, CONTAINER_CPU_QUERY),
         _safe_query(client, CONTAINER_MEMORY_QUERY),
     )
+    database = build_database_metrics(client)
     return MonitoringSummaryOut(
         available=True,
         reason=None,
@@ -242,6 +316,7 @@ def build_summary(client: PrometheusClient) -> MonitoringSummaryOut:
         host=host,
         targets=targets,
         containers=containers,
-        alerts=evaluate_alerts(host, targets),
+        alerts=evaluate_alerts(host, targets, database),
         thresholds=THRESHOLDS,
+        database=database,
     )

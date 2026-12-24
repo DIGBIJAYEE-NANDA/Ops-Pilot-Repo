@@ -1,0 +1,8 @@
+# Terraform local state and variable files — never commit state
+# (it can contain sensitive values) or real tfvars.
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfvars
+crash.log
+crash.*.log

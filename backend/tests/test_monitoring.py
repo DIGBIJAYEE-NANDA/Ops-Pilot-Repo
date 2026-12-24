@@ -234,7 +234,7 @@ def test_overview_phase4_counts(client):
     )
     assert response.status_code == 200
     body = response.json()
-    assert body["phase"] == "Phase 4 – Incident management"
+    assert body["phase"] == "Phase 5 – AI RCA and DevOps"
     # Prometheus is unreachable in tests: honest zeros, not sample data.
     assert body["services"] == 0
     assert body["alerts"] == 0

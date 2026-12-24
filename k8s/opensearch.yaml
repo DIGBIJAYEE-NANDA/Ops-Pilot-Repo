@@ -1,0 +1,106 @@
+# =====================================================================
+# OpenSearch — DEV-ONLY CONFIGURATION, same as docker-compose.yml:
+# the security plugin is DISABLED, so anyone who can reach port 9200
+# has full, unauthenticated access to the logs. Acceptable on a local
+# Minikube cluster only — NEVER run this anywhere shared or in
+# production; enable security + TLS + auth first.
+# Single node, heap capped at 512 MB (expect ~1-1.5 GB RAM total).
+# =====================================================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: opensearch
+  namespace: opspilot
+  labels:
+    app: opensearch
+    app.kubernetes.io/part-of: opspilot
+spec:
+  serviceName: opensearch
+  replicas: 1
+  selector:
+    matchLabels:
+      app: opensearch
+  template:
+    metadata:
+      labels:
+        app: opensearch
+        app.kubernetes.io/part-of: opspilot
+    spec:
+      # OpenSearch runs as uid/gid 1000 in the official image.
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        # OpenSearch requires vm.max_map_count >= 262144 on the node.
+        # Minikube's VM usually already satisfies this, but setting it
+        # here makes the manifest self-contained. The init container
+        # needs privilege to write the sysctl.
+        - name: sysctl
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - sysctl -w vm.max_map_count=262144
+          securityContext:
+            privileged: true
+      containers:
+        - name: opensearch
+          image: opensearchproject/opensearch:2.18.0
+          ports:
+            - containerPort: 9200
+          env:
+            - name: discovery.type
+              value: "single-node"
+            # DEV-ONLY: see warning at the top of this file.
+            - name: DISABLE_SECURITY_PLUGIN
+              value: "true"
+            - name: OPENSEARCH_JAVA_OPTS
+              value: "-Xms512m -Xmx512m"
+            - name: bootstrap.memory_lock
+              value: "true"
+          readinessProbe:
+            httpGet:
+              path: /_cluster/health
+              port: 9200
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /_cluster/health
+              port: 9200
+            initialDelaySeconds: 90
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "1000m"
+              memory: "1536Mi"
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/opensearch/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opensearch
+  namespace: opspilot
+  labels:
+    app: opensearch
+    app.kubernetes.io/part-of: opspilot
+spec:
+  type: ClusterIP
+  selector:
+    app: opensearch
+  ports:
+    - port: 9200
+      targetPort: 9200

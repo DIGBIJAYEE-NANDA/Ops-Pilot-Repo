@@ -38,6 +38,19 @@ class Settings:
     # notification is only recorded on the incident timeline. There is no
     # email/SMTP sending yet — that is future work, not faked here.
     notification_webhook_url: str = os.getenv("NOTIFICATION_WEBHOOK_URL", "").strip()
+    # Phase 5 AI RCA. Ollama is an OPTIONAL enhancement: the deterministic
+    # heuristic RCA always runs and works without it. Disabled by default
+    # so a plain `docker compose up` never pulls a multi-GB model or waits
+    # on a local LLM. Enable with OLLAMA_ENABLED=true once Ollama is
+    # running (see docker-compose.yml `ai` profile / README).
+    ollama_enabled: bool = os.getenv("OLLAMA_ENABLED", "false").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    ollama_url: str = os.getenv("OLLAMA_URL", "http://ollama:11434")
+    ollama_model: str = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
+    # Local models on CPU can be slow; generous but bounded so an RCA
+    # request can never hang forever.
+    ollama_timeout_seconds: float = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60"))
     cors_origins: tuple[str, ...] = tuple(
         origin.strip()
         for origin in os.getenv(
