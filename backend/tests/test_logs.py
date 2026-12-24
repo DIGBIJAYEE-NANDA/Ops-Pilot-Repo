@@ -114,6 +114,32 @@ def test_demo_scenario_shape():
     assert timestamps == sorted(timestamps)
 
 
+def test_metadata_types_normalised_for_opensearch_mapping():
+    # Regression (CI run #7): request logs index duration_ms as a float,
+    # so demo/ingested int durations must be coerced to float or
+    # OpenSearch rejects them with a mapper type conflict.
+    from app.logs import entry_to_document, normalise_metadata
+    from app.schemas import LogEntryIn
+
+    assert normalise_metadata({"duration_ms": 730})["duration_ms"] == 730.0
+    assert isinstance(
+        normalise_metadata({"duration_ms": 730})["duration_ms"], float
+    )
+    assert normalise_metadata({"status_code": 504.0})["status_code"] == 504
+    assert normalise_metadata({"custom": 1}) == {"custom": 1}
+    for entry in demo_scenario_entries("demo-cid"):
+        document = entry_to_document(entry)
+        duration = document["metadata"].get("duration_ms")
+        assert duration is None or isinstance(duration, float)
+    doc = entry_to_document(
+        LogEntryIn(
+            service="svc", level=LogLevel.info, message="m",
+            metadata={"duration_ms": 5},
+        )
+    )
+    assert doc["metadata"]["duration_ms"] == 5.0
+
+
 def test_build_search_body_filters_and_bounds():
     body = build_search_body(
         q="timeout", service="payment-api", level="error",

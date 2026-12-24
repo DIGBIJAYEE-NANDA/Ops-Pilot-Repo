@@ -111,7 +111,27 @@ class OpenSearchClient:
                         "level": {"type": "keyword"},
                         "message": {"type": "text"},
                         "correlation_id": {"type": "keyword"},
-                        "metadata": {"type": "object", "enabled": True},
+                        # Explicit types for well-known metadata fields.
+                        # Without these, OpenSearch dynamically maps
+                        # duration_ms from whichever document arrives
+                        # first: request logs send a float (e.g. 12.34),
+                        # demo entries sent ints, and indexing then fails
+                        # with "mapper [metadata.duration_ms] cannot be
+                        # changed from type [float] to [long]" (CI run #7).
+                        "metadata": {
+                            "type": "object",
+                            "enabled": True,
+                            "properties": {
+                                "duration_ms": {"type": "float"},
+                                "status_code": {"type": "long"},
+                                "demo": {"type": "boolean"},
+                                "scenario": {"type": "keyword"},
+                                "method": {"type": "keyword"},
+                                "path": {"type": "keyword"},
+                                "route": {"type": "keyword"},
+                                "status": {"type": "long"},
+                            },
+                        },
                     }
                 },
             },
@@ -196,6 +216,25 @@ def default_client() -> OpenSearchClient:
     return OpenSearchClient(base_url=settings.opensearch_url)
 
 
+def normalise_metadata(metadata: dict | None) -> dict:
+    """Coerce well-known metadata fields to their mapped types.
+
+    OpenSearch rejects a document whose field type conflicts with the
+    index mapping, so an int duration_ms must become a float before
+    indexing (request logs already send floats). Unknown fields pass
+    through untouched.
+    """
+    normalised = dict(metadata or {})
+    duration = normalised.get("duration_ms")
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+        normalised["duration_ms"] = float(duration)
+    for key in ("status_code", "status"):
+        value = normalised.get(key)
+        if isinstance(value, float) and value.is_integer():
+            normalised[key] = int(value)
+    return normalised
+
+
 def entry_to_document(entry: LogEntryIn) -> dict:
     timestamp = entry.timestamp or datetime.now(timezone.utc)
     if timestamp.tzinfo is None:
@@ -206,7 +245,7 @@ def entry_to_document(entry: LogEntryIn) -> dict:
         "level": entry.level.value,
         "message": entry.message,
         "correlation_id": entry.correlation_id or correlation_id_var.get(),
-        "metadata": entry.metadata or {},
+        "metadata": normalise_metadata(entry.metadata),
     }
 
 
