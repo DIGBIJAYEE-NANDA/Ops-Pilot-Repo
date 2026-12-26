@@ -178,3 +178,149 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose down -v
+
+  kubernetes:
+    name: Kubernetes (kind) + Terraform
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kind + kubectl (pinned)
+        run: |
+          curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.25.0/kind-linux-amd64
+          chmod +x kind && sudo mv kind /usr/local/bin/kind
+          curl -fsSLo kubectl https://dl.k8s.io/release/v1.31.4/bin/linux/amd64/kubectl
+          chmod +x kubectl && sudo mv kubectl /usr/local/bin/kubectl
+          kind version && kubectl version --client
+      - name: Create kind cluster
+        run: |
+          kind create cluster --name opspilot-ci --wait 120s
+          kubectl cluster-info
+          kubectl get nodes
+      - name: Terraform fmt / init / validate / plan / apply (namespace + config)
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+      - name: Run Terraform against the kind cluster
+        working-directory: terraform
+        run: |
+          terraform fmt -check -diff
+          terraform init -input=false
+          terraform validate
+          terraform plan -input=false \
+            -var="kubeconfig_path=$HOME/.kube/config" \
+            -var="kube_context=kind-opspilot-ci"
+          terraform apply -input=false -auto-approve \
+            -var="kubeconfig_path=$HOME/.kube/config" \
+            -var="kube_context=kind-opspilot-ci"
+          kubectl get namespace opspilot
+          kubectl get configmap opspilot-config -n opspilot
+          echo "Terraform applied namespace + config to a real cluster"
+      - name: Build backend + frontend images and load into kind
+        run: |
+          docker build -t opspilot-backend:latest backend
+          docker build -t opspilot-frontend:latest frontend
+          kind load docker-image opspilot-backend:latest --name opspilot-ci
+          kind load docker-image opspilot-frontend:latest --name opspilot-ci
+      - name: Create dev-only Secret (CI values, never committed)
+        run: |
+          kubectl create secret generic opspilot-secrets -n opspilot \
+            --from-literal=POSTGRES_PASSWORD=ci-dev-only-password \
+            --from-literal=JWT_SECRET=ci-dev-only-jwt-secret \
+            --from-literal=GRAFANA_ADMIN_PASSWORD=ci-dev-only-grafana \
+            --from-literal=DATABASE_URL='postgresql+psycopg://opspilot:ci-dev-only-password@postgres:5432/opspilot' \
+            --from-literal=DATA_SOURCE_NAME='postgresql://opspilot:ci-dev-only-password@postgres:5432/opspilot?sslmode=disable'
+      - name: Apply full Kustomize stack
+        run: |
+          kubectl apply -k k8s/
+          kubectl get all -n opspilot
+      - name: Wait for core workloads (postgres, backend, frontend)
+        run: |
+          kubectl rollout status statefulset/postgres -n opspilot --timeout=300s
+          kubectl rollout status deployment/backend -n opspilot --timeout=300s
+          kubectl rollout status deployment/frontend -n opspilot --timeout=300s
+          kubectl get pods -n opspilot
+      - name: Report remaining workloads honestly (not gated)
+        run: |
+          echo "Full pod status (OpenSearch/Grafana/Prometheus/exporter applied;"
+          echo "readiness reported, core workloads above are the gate):"
+          kubectl get pods -n opspilot -o wide
+          for d in prometheus grafana postgres-exporter; do
+            kubectl rollout status deployment/$d -n opspilot --timeout=120s \
+              && echo "$d ready" || echo "::warning::$d not ready within 120s (see pod status above)"
+          done
+          kubectl rollout status statefulset/opensearch -n opspilot --timeout=240s \
+            && echo "opensearch ready" || echo "::warning::opensearch not ready within 240s (see pod status above)"
+      - name: Smoke test backend + frontend via port-forward
+        run: |
+          kubectl port-forward -n opspilot svc/backend 8000:8000 &
+          kubectl port-forward -n opspilot svc/frontend 8080:8080 &
+          sleep 5
+          curl -fsS http://localhost:8000/health
+          echo
+          curl -fsS -X POST http://localhost:8000/api/auth/register \
+            -H "Content-Type: application/json" \
+            -d '{"email":"ci-k8s@example.com","password":"ci-test-password","full_name":"CI K8s"}' \
+            | grep -q access_token
+          echo "Backend on Kubernetes registered a user against PostgreSQL"
+          curl -fsS http://localhost:8080/ | grep -qi "<html"
+          echo "Frontend on Kubernetes is served"
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl get all -n opspilot || true
+          kubectl describe pods -n opspilot || true
+          for p in $(kubectl get pods -n opspilot -o name); do
+            echo "===== logs $p ====="
+            kubectl logs -n opspilot "$p" --all-containers --tail=100 || true
+          done
+      - name: Delete kind cluster
+        if: always()
+        run: kind delete cluster --name opspilot-ci || true
+
+  ollama:
+    name: Ollama (real model)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install backend dependencies
+        working-directory: backend
+        run: pip install -r requirements.txt
+      - name: Start Ollama (pinned image, same as Compose)
+        run: |
+          docker run -d --name ollama -p 11434:11434 ollama/ollama:0.5.7
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:11434/api/version; then
+              echo; echo "Ollama is up"; break
+            fi
+            echo "Waiting for Ollama... ($i/30)"; sleep 2
+          done
+          curl -fsS http://localhost:11434/api/version
+      - name: Pull small real model (qwen2.5:0.5b)
+        run: |
+          curl -fsS -X POST http://localhost:11434/api/pull \
+            -H "Content-Type: application/json" \
+            -d '{"model":"qwen2.5:0.5b","stream":false}' \
+            --max-time 900
+          echo
+          curl -fsS http://localhost:11434/api/tags
+      - name: Run RCA enhancement against the real model
+        working-directory: backend
+        env:
+          OLLAMA_URL: http://localhost:11434
+          OLLAMA_MODEL: qwen2.5:0.5b
+          OLLAMA_TIMEOUT_SECONDS: "300"
+        run: python scripts/verify_ollama_rca.py
+      - name: Ollama logs on failure
+        if: failure()
+        run: docker logs ollama || true
+      - name: Stop Ollama
+        if: always()
+        run: docker rm -f ollama || true
