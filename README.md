@@ -18,10 +18,10 @@ backend tests, frontend build, and a Docker Compose smoke test against
 PostgreSQL + the monitoring/log stack. Phase 5 adds evidence-backed RCA
 with optional local Ollama, database monitoring via postgres-exporter,
 a production-ish Compose override, Kubernetes (Minikube) manifests,
-minimal Terraform, and extended CI. Honest verification status for each
-piece is called out below — manifests are YAML-validated, not yet run on
-a real cluster; Ollama is tested against a fake transport, not a real
-model, in CI.
+minimal Terraform, and extended CI. All of it is verified in GitHub
+Actions CI (run #10, 26 Dec 2026): the Kubernetes manifests are applied
+to a real kind cluster, Terraform is applied against it, and Ollama runs
+a real model (qwen2.5:0.5b) for an RCA narrative.
 
 What works now:
 
@@ -126,14 +126,17 @@ What works now:
   unpublished, log rotation, resource limits — still not hardened prod;
   see its header), Kubernetes manifests for Minikube in `k8s/`
   (Kustomize; Ollama in `k8s/optional/`), and minimal Terraform in
-  `terraform/` (namespace + config only). **Verification honesty:**
-  manifests/Terraform are YAML/HCL-checked locally and in CI, but have
-  not been applied to a real cluster from CI — see `k8s/README.md` and
-  `terraform/README.md` for the manual runbook and caveats
+  `terraform/` (namespace + config only). **Verified in CI:** the full
+  Kustomize stack is applied to a real kind cluster (core workloads
+  waited on, in-cluster smoke test) and Terraform is fmt/validate/plan/
+  applied against it — see `k8s/README.md` and `terraform/README.md`
+  for the manual Minikube runbook
 - **CI/CD**: GitHub Actions runs backend tests, frontend build,
-  manifest/Compose validation, and a Compose smoke test that now also
-  waits for real OpenSearch, seeds the demo incident, runs heuristic
-  RCA against it, and asserts database metrics arrive via the exporter.
+  manifest/Compose validation, a Compose smoke test that waits for real
+  OpenSearch, seeds the demo incident, runs heuristic RCA against it and
+  asserts database metrics arrive via the exporter, a Kubernetes (kind)
+  + Terraform job, and an Ollama job running a real qwen2.5:0.5b model
+  for an RCA narrative.
   (Workflow file updates must be pasted manually — see
   `docs/ci-workflow-phase5.yml` — because the GitHub app used for
   pushes cannot modify workflow files.)
@@ -142,8 +145,7 @@ Still future work, honestly: email/SMTP notifications and Alertmanager
 routing (webhook is the current extent), Alembic migrations,
 OpenSearch security/TLS, Kubernetes monitoring *of* pods/nodes as a
 product feature (manifests deploy OpsPilot *to* Kubernetes; scraping
-kube-state-metrics is not wired yet), and a real-cluster/Ollama
-end-to-end test.
+kube-state-metrics is not wired yet).
 
 ## Architecture
 
@@ -324,7 +326,9 @@ GitHub Actions CI additionally runs the full Docker Compose stack
 (including Prometheus, node-exporter, cAdvisor, Grafana, OpenSearch and
 postgres-exporter) as a smoke test, waits for real OpenSearch, seeds
 the demo incident, runs heuristic RCA against it, and asserts database
-metrics arrive. CI does not run Ollama or a Kubernetes cluster.
+metrics arrive. CI also applies the Kubernetes manifests to a real kind
+cluster with Terraform, and runs Ollama with a real qwen2.5:0.5b model
+asserting a genuine AI RCA narrative.
 
 Frontend production build check:
 
@@ -429,4 +433,4 @@ opspilot-app/
 2. **Monitoring** — Prometheus, Linux + Docker monitoring, threshold alerts ✅
 3. **Log intelligence** — OpenSearch, centralised ingestion, correlation-ID search ✅
 4. **Incident management** — incidents, timelines, dependency mapping, resolution tracking ✅
-5. **AI and DevOps** — Ollama, evidence-backed RCA, Docker Compose + Kubernetes deployment, CI/CD ← *this slice* (manifests/Ollama not yet cluster/model-verified in CI; see Status)
+5. **AI and DevOps** — Ollama, evidence-backed RCA, Docker Compose + Kubernetes deployment, CI/CD ✅ (cluster/model-verified in CI run #10)
